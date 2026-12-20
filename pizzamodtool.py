@@ -31,7 +31,8 @@ from PySide6.QtWidgets import (
     QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
-    QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget
+    QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QMenu, QDialog
 )
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -59,6 +60,7 @@ class RoomInstance:
     y: int
     scale_x: float = 1.0
     scale_y: float = 1.0
+    sprite_name: str = ""
 
 
 @dataclass
@@ -92,6 +94,7 @@ class ScanResult:
     objects: list[str] = field(default_factory=list)
     rooms: list[RoomInfo] = field(default_factory=list)
     code_entries: list[str] = field(default_factory=list)
+    sound_entries: list[str] = field(default_factory=list)
     textures: list[TextureEntry] = field(default_factory=list)
 
 
@@ -332,6 +335,7 @@ def scan_data_win(path: Path) -> ScanResult:
             sprites = parse_pointer_list_names(mm, chunk_map["SPRT"]) if "SPRT" in chunk_map else []
             objects = parse_pointer_list_names(mm, chunk_map["OBJT"]) if "OBJT" in chunk_map else []
             code_entries = parse_pointer_list_names(mm, chunk_map["CODE"]) if "CODE" in chunk_map else []
+            sound_entries = parse_pointer_list_names(mm, chunk_map["SOND"]) if "SOND" in chunk_map else []
             rooms = parse_rooms(mm, chunk_map["ROOM"], objects) if "ROOM" in chunk_map else []
             # Search the whole file, not only TXTR. Some builds contain standalone PNGs
             # elsewhere; many native TXTR pages still need TPAG/TXTR decoding.
@@ -355,6 +359,7 @@ def scan_data_win(path: Path) -> ScanResult:
                 objects=objects,
                 rooms=rooms,
                 code_entries=code_entries,
+                sound_entries=sound_entries,
                 textures=textures,
             )
     except OSError as exc:
@@ -416,11 +421,12 @@ class GmlHighlighter(QSyntaxHighlighter):
 # ---------------------------------------------------------------------------
 
 class DraggableObjectItem(QGraphicsRectItem):
-    def __init__(self, instance: RoomInstance, grid_size: int = 32, on_select=None):
+    def __init__(self, instance: RoomInstance, grid_size: int = 32, on_select=None, on_context_menu=None):
         super().__init__(0, 0, 32, 32)
         self.instance = instance
         self.grid_size = grid_size
         self.on_select = on_select
+        self.on_context_menu = on_context_menu
 
         self.setPos(instance.x, instance.y)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
@@ -449,6 +455,20 @@ class DraggableObjectItem(QGraphicsRectItem):
         font = QFont("Sans", 7)
         label.setFont(font)
         label.setPos(2, -12)
+
+    def contextMenuEvent(self, event):
+        if not self.on_context_menu:
+            return super().contextMenuEvent(event)
+        menu = QMenu()
+        menu.addAction("Edit Object…")
+        menu.addAction("Add / Edit Script…")
+        menu.addAction("Edit Object Sprite…")
+        menu.addSeparator()
+        menu.addAction("Delete Object")
+        chosen = menu.exec(event.screenPos())
+        if chosen:
+            self.on_context_menu(self.instance, chosen.text())
+        event.accept()
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange and self.scene():
@@ -489,6 +509,7 @@ class PizzaModTool(QMainWindow):
             )
         }
         self.current_room: RoomInfo | None = None
+        self._next_instance_id = 100000
 
         self._build_ui()
         self._build_menu()
@@ -508,6 +529,15 @@ class PizzaModTool(QMainWindow):
         )
         self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         top.addWidget(self.path_label, 1)
+        self.music_button = QPushButton("♫ Music / Soundbanks")
+        self.music_button.setToolTip("Browse music resources and nearby soundbanks (S)")
+        self.music_button.clicked.connect(self.show_music_browser)
+        top.addWidget(self.music_button)
+        self.music_action = QAction("Music / Soundbanks", self)
+        self.music_action.setShortcut("S")
+        self.music_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        self.music_action.triggered.connect(self.show_music_browser)
+        self.addAction(self.music_action)
         root.addLayout(top)
 
         # Main Tabs
@@ -874,7 +904,7 @@ class PizzaModTool(QMainWindow):
 
         # Draw instances
         for inst in room.instances:
-            box = DraggableObjectItem(inst, grid_size=grid, on_select=self.on_instance_selected)
+            box = DraggableObjectItem(inst, grid_size=grid, on_select=self.on_instance_selected, on_context_menu=self.on_instance_context_menu)
             self.room_scene.addItem(box)
 
         self.room_scene.setSceneRect(-64, -64, room.width + 128, room.height + 128)
@@ -900,7 +930,8 @@ class PizzaModTool(QMainWindow):
             return
 
         obj_idx, obj_name = item.data(Qt.ItemDataRole.UserRole)
-        new_id = 100000 + len(self.current_room.instances) + 1
+        self._next_instance_id = max(self._next_instance_id + 1, 100000 + len(self.current_room.instances) + 1)
+        new_id = self._next_instance_id
         inst = RoomInstance(
             inst_id=new_id,
             object_index=obj_idx,
@@ -911,6 +942,85 @@ class PizzaModTool(QMainWindow):
         self.current_room.instances.append(inst)
         self.refresh_room_canvas()
         self.statusBar().showMessage(f"Placed {obj_name} in {self.current_room.name} at (64, 64).")
+
+
+    def on_instance_context_menu(self, inst: RoomInstance, action: str):
+        if action == "Delete Object":
+            answer = QMessageBox.question(self, "Delete room instance", f"Delete {inst.object_name} (instance {inst.inst_id}) from this room?")
+            if answer == QMessageBox.StandardButton.Yes:
+                self.current_room.instances = [item for item in self.current_room.instances if item is not inst]
+                self.refresh_room_canvas()
+        elif action == "Edit Object…":
+            x, ok_x = QInputDialog.getInt(self, "Edit Object", "X position:", inst.x, -100000, 100000)
+            if not ok_x:
+                return
+            y, ok_y = QInputDialog.getInt(self, "Edit Object", "Y position:", inst.y, -100000, 100000)
+            if ok_y:
+                inst.x, inst.y = x, y
+                self.refresh_room_canvas()
+        elif action == "Add / Edit Script…":
+            default = f"gml_Object_{inst.object_name}_Create_0"
+            name, ok = QInputDialog.getText(self, "Object Script", "Script/event name:", text=default)
+            if ok and name.strip():
+                clean = name.strip()
+                if clean not in self.custom_scripts:
+                    self.custom_scripts[clean] = f"// Script attached to {inst.object_name}\n// Select the appropriate event when integrating this script.\n"
+                self.filter_scripts()
+                for i in range(self.script_list.count()):
+                    item = self.script_list.item(i)
+                    if item.data(Qt.ItemDataRole.UserRole) == ("custom", clean):
+                        self.script_list.setCurrentItem(item)
+                        self.tabs.setCurrentIndex(2)
+                        break
+        elif action == "Edit Object Sprite…":
+            if not self.result or not self.result.sprites:
+                QMessageBox.information(self, "No Sprites", "No sprite names were parsed from SPRT yet.")
+                return
+            selected, ok = QInputDialog.getItem(self, "Edit Object Sprite", f"Choose sprite for {inst.object_name}:", self.result.sprites, 0, False)
+            if ok:
+                inst.sprite_name = selected
+                self.statusBar().showMessage(f"Preview override for {inst.object_name}: {selected} (session preview only; not written into data.win).")
+
+    def show_music_browser(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Music & Soundbank Browser")
+        dialog.resize(620, 480)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("<b>Music resources in data.win and nearby soundbanks</b>"))
+        listing = QListWidget()
+        layout.addWidget(listing, 1)
+        found = 0
+        if self.result:
+            for name in self.result.sound_entries:
+                listing.addItem(QListWidgetItem(f"[data.win / SOND] {name}"))
+                found += 1
+            root = self.result.path.parent
+            folders = [root, root / "sound"]
+            audio_exts = {".ogg", ".mp3", ".wav", ".flac", ".opus", ".wem", ".bank", ".bnk", ".m4a", ".mid", ".midi"}
+            seen = set()
+            for folder in folders:
+                if not folder.is_dir():
+                    continue
+                try:
+                    candidates = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+                except OSError:
+                    continue
+                for candidate in candidates:
+                    if candidate.is_file() and candidate.suffix.lower() in audio_exts and candidate.resolve() not in seen:
+                        seen.add(candidate.resolve())
+                        try:
+                            size = format_bytes(candidate.stat().st_size)
+                        except OSError:
+                            size = "size unavailable"
+                        listing.addItem(QListWidgetItem(f"[{candidate.parent.name or 'game folder'}] {candidate.name} — {size}"))
+                        found += 1
+        if not found:
+            listing.addItem("No named SOND entries or supported audio/soundbank files found.")
+            listing.addItem("Checked the loaded .win file's folder and its sound/ subfolder.")
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dialog.accept)
+        layout.addWidget(close_btn)
+        dialog.exec()
 
     def export_room_json(self):
         if not self.current_room:
