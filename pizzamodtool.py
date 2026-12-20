@@ -199,6 +199,48 @@ def parse_rooms(mm: mmap.mmap, chunk: Chunk, object_names: list[str]) -> list[Ro
     return rooms
 
 
+def inspect_fmod_bank(path: Path, max_strings: int = 200) -> dict:
+    """Lightweight FMOD bank chunk and string-table inspection; no FMOD runtime required."""
+    result = {"chunks": [], "strings": [], "valid": False, "error": ""}
+    try:
+        size = path.stat().st_size
+        if size < 8 or size > 512 * 1024 * 1024:
+            result["error"] = "Bank size outside safe inspection limits."
+            return result
+        data = path.read_bytes()
+        pos = 0
+        while pos + 8 <= len(data) and len(result['chunks']) < 256:
+            tag = data[pos:pos + 4]
+            length = struct.unpack_from("<I", data, pos + 4)[0]
+            end = pos + 8 + length
+            if not all(32 <= value <= 126 for value in tag) or end > len(data):
+                break
+            name = tag.decode("ascii", "replace")
+            result["chunks"].append((name, length, pos))
+            if name == "BKHD":
+                result["valid"] = True
+            if name in {"STID", "STRG", "FSTR", "ENVS", "PLAT"}:
+                block = data[pos + 8:end]
+                for match in re.finditer(rb'[ -~]{4,160}', block):
+                    value = match.group(0).decode("utf-8", "replace").strip()
+                    if value and value not in result["strings"]:
+                        result["strings"].append(value)
+                        if len(result["strings"]) >= max_strings:
+                            break
+            pos = end
+        if result['valid'] and len(result['strings']) < max_strings:
+            scan = data[:min(len(data), 16 * 1024 * 1024)]
+            for match in re.finditer(rb'event:/[^\x00\r\n]{1,160}', scan):
+                value = match.group(0).decode("utf-8", "replace").strip()
+                if value and value not in result["strings"]:
+                    result["strings"].append(value)
+                    if len(result['strings']) >= max_strings:
+                        break
+    except OSError as exc:
+        result["error"] = str(exc)
+    return result
+
+
 def parse_textures(mm: mmap.mmap, chunk: Chunk | None = None) -> list[TextureEntry]:
     """
     Find valid embedded PNG images anywhere in data.win.
@@ -1049,6 +1091,15 @@ class PizzaModTool(QMainWindow):
                             size = "size unavailable"
                         listing.addItem(QListWidgetItem(f"[{candidate.parent.name or 'game folder'}] {candidate.name} — {size}"))
                         found += 1
+                        if candidate.suffix.lower() == ".bank":
+                            bank = inspect_fmod_bank(candidate)
+                            if bank["valid"]:
+                                for tag, length, _offset in bank["chunks"]:
+                                    listing.addItem(QListWidgetItem(f"    FMOD {tag}: {format_bytes(length)}"))
+                                for value in bank["strings"][:60]:
+                                    listing.addItem(QListWidgetItem(f"      • {value}"))
+                            elif bank["error"]:
+                                listing.addItem(QListWidgetItem(f"    Bank: {bank['error']}"))
         if not found:
             listing.addItem("No named SOND entries or supported audio/soundbank files found.")
             listing.addItem("Checked the loaded .win file's folder and its sound/ subfolder.")
