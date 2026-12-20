@@ -26,7 +26,7 @@ from PySide6.QtGui import (
     QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap,
     QSyntaxHighlighter, QTextCharFormat
 )
-from gm_asset_pipeline import parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared
+from gm_asset_pipeline import (parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared, inspect_compiled_payload)
 
 from PySide6.QtWidgets (
     QApplication, QCheckBox, QFileDialog, QGraphicsItem, QGraphicsRectItem,
@@ -1279,20 +1279,14 @@ class PizzaModTool(QMainWindow):
             detail = self.result.code_details.get(name, {}) if self.result else {}
             raw = detail.get("bytecode", b"")
             if raw:
-                lines = [
-                    f"// COMPILED GAMEMAKER BYTECODE — {name}",
-                    f"// {detail.get('length', 0)} bytes | locals={detail.get('locals', 0)} | args={detail.get('arguments', 0)}",
-                    f"// Offset: 0x{detail.get('bytecode_offset', 0):X}",
-                    "// Actual compiled payload, not reconstructed GML source.",
-                    "// Displayed as 32-bit words; opcode decoding requires the exact VM version.",
-                    ""
-                ]
-                for offset in range(0, len(raw), 4):
-                    word = raw[offset:offset + 4]
-                    hex_bytes = " ".join(f"{value:02X}" for value in word)
-                    number = int.from_bytes(word.ljust(4, b"\x00"), "little")
-                    lines.append(f"{offset:08X}  {hex_bytes:<11}  {number:08X}")
-                self.gml_editor.setPlainText("\n".join(lines))
+                header = (
+                    f"// COMPILED GAMEMAKER BYTECODE — {name}\n"
+                    f"// {detail.get('length', 0)} bytes | locals={detail.get('locals', 0)} | args={detail.get('arguments', 0)}\n"
+                    f"// Offset: 0x{detail.get('bytecode_offset', 0):X}\n"
+                    "// Actual compiled payload, not reconstructed GML source.\n"
+                    "// Word view is diagnostic only; opcode decoding needs the exact VM version.\n\n"
+                )
+                self.gml_editor.setPlainText(header + inspect_compiled_payload(raw))
             else:
                 self.gml_editor.setPlainText(
                     f"// {name}\n"
