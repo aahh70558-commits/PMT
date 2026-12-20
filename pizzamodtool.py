@@ -867,7 +867,7 @@ class PizzaModTool(QMainWindow):
         self.path_label.setText(
             f"{path} ({format_bytes(result.file_size)} | "
             f"{len(result.rooms)} Rooms, {len(result.sprites)} Sprites, "
-            f"{len(result.textures)} Texture Sheets, {len(result.code_entries)} Scripts)"
+            f"{len(result.textures)} PNG Images, {len(result.texture_page_items)} Atlas Entries, {len(result.code_entries)} Scripts)"
         )
 
         # Populate Chunks table
