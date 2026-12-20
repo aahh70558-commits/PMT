@@ -26,7 +26,9 @@ from PySide6.QtGui import (
     QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap,
     QSyntaxHighlighter, QTextCharFormat
 )
-from PySide6.QtWidgets import (
+from gm_asset_pipeline import parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared
+
+from PySide6.QtWidgets (
     QApplication, QCheckBox, QFileDialog, QGraphicsItem, QGraphicsRectItem,
     QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -97,6 +99,7 @@ class ScanResult:
     sound_entries: list[str] = field(default_factory=list)
     code_details: dict[str, dict] = field(default_factory=dict)
     textures: list[TextureEntry] = field(default_factory=list)
+    texture_page_items: list = field(default_factory=list)
 
 
 class DataWinError(Exception):
@@ -201,45 +204,13 @@ def parse_rooms(mm: mmap.mmap, chunk: Chunk, object_names: list[str]) -> list[Ro
 
 
 def inspect_fmod_bank(path: Path, max_strings: int = 200) -> dict:
-    """Lightweight FMOD bank chunk and string-table inspection; no FMOD runtime required."""
-    result = {"chunks": [], "strings": [], "valid": False, "error": ""}
+    """Compatibility wrapper around the bounded, mmap-based shared bank reader."""
     try:
-        size = path.stat().st_size
-        if size < 8 or size > 512 * 1024 * 1024:
-            result["error"] = "Bank size outside safe inspection limits."
-            return result
-        data = path.read_bytes()
-        pos = 0
-        while pos + 8 <= len(data) and len(result['chunks']) < 256:
-            tag = data[pos:pos + 4]
-            length = struct.unpack_from("<I", data, pos + 4)[0]
-            end = pos + 8 + length
-            if not all(32 <= value <= 126 for value in tag) or end > len(data):
-                break
-            name = tag.decode("ascii", "replace")
-            result["chunks"].append((name, length, pos))
-            if name == "BKHD":
-                result["valid"] = True
-            if name in {"STID", "STRG", "FSTR", "ENVS", "PLAT"}:
-                block = data[pos + 8:end]
-                for match in re.finditer(rb'[ -~]{4,160}', block):
-                    value = match.group(0).decode("utf-8", "replace").strip()
-                    if value and value not in result["strings"]:
-                        result["strings"].append(value)
-                        if len(result["strings"]) >= max_strings:
-                            break
-            pos = end
-        if result['valid'] and len(result['strings']) < max_strings:
-            scan = data[:min(len(data), 16 * 1024 * 1024)]
-            for match in re.finditer(rb'event:/[^\x00\r\n]{1,160}', scan):
-                value = match.group(0).decode("utf-8", "replace").strip()
-                if value and value not in result["strings"]:
-                    result["strings"].append(value)
-                    if len(result['strings']) >= max_strings:
-                        break
+        report = inspect_fmod_bank_shared(path, max_strings=max_strings)
+        return {"chunks": report.chunks, "strings": report.strings,
+                "valid": report.valid_fsbk, "error": "; ".join(report.warnings)}
     except OSError as exc:
-        result["error"] = str(exc)
-    return result
+        return {"chunks": [], "strings": [], "valid": False, "error": str(exc)}
 
 
 def parse_code_details(mm: mmap.mmap, chunk: Chunk) -> dict[str, dict]:
@@ -411,6 +382,11 @@ def scan_data_win(path: Path) -> ScanResult:
             code_details = parse_code_details(mm, chunk_map["CODE"]) if "CODE" in chunk_map else {}
             sound_entries = parse_pointer_list_names(mm, chunk_map["SOND"]) if "SOND" in chunk_map else []
             rooms = parse_rooms(mm, chunk_map["ROOM"], objects) if "ROOM" in chunk_map else []
+            texture_page_items = []
+            if "TPAG" in chunk_map:
+                tpag = chunk_map["TPAG"]
+                texture_page_items, tpag_warnings = parse_tpag_items(mm, tpag.data_offset, tpag.size)
+                warnings.extend(tpag_warnings)
             # Search the whole file, not only TXTR. Some builds contain standalone PNGs
             # elsewhere; many native TXTR pages still need TPAG/TXTR decoding.
             textures = parse_textures(mm)
@@ -436,6 +412,7 @@ def scan_data_win(path: Path) -> ScanResult:
                 sound_entries=sound_entries,
                 code_details=code_details,
                 textures=textures,
+                texture_page_items=texture_page_items,
             )
     except OSError as exc:
         raise DataWinError(f"Could not read file: {exc}") from exc
