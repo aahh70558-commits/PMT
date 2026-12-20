@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PizzaModTool (PMT) 0.2
+PizzaModTool (PMT) 0.3
 A Pizza Tower / GameMaker data.win Inspector, Texture Viewer, GML Editor & Room Previewer.
 
 Requirements:
@@ -196,41 +196,71 @@ def parse_rooms(mm: mmap.mmap, chunk: Chunk, object_names: list[str]) -> list[Ro
     return rooms
 
 
-def parse_textures(mm: mmap.mmap, chunk: Chunk) -> list[TextureEntry]:
-    """Scan the TXTR chunk for embedded PNG texture atlases."""
+def parse_textures(mm: mmap.mmap, chunk: Chunk | None = None) -> list[TextureEntry]:
+    """
+    Find valid embedded PNG images anywhere in data.win.
+
+    GameMaker texture pages are commonly stored as compressed/raw GPU data rather
+    than standalone PNG files. This scanner therefore does not assume that PNGs
+    must live inside TXTR. It safely discovers ordinary embedded PNG resources
+    wherever they occur in the file. It deliberately does not mistake arbitrary
+    byte sequences containing the PNG signature for complete images.
+    """
     textures: list[TextureEntry] = []
-    start = chunk.data_offset
-    end = chunk.data_offset + chunk.size
-    pos = start
+    pos = 0
+    file_end = len(mm)
+    max_images = 100_000
 
-    idx = 0
-    while pos < end:
-        png_start = mm.find(PNG_MAGIC, pos, end)
-        if png_start == -1:
+    while pos < file_end and len(textures) < max_images:
+        png_start = mm.find(PNG_MAGIC, pos, file_end)
+        if png_start < 0:
             break
-        png_end = mm.find(PNG_IEND, png_start, end)
-        if png_end == -1:
-            break
-        png_end += len(PNG_IEND)
 
-        width, height = 0, 0
-        if png_start + 24 <= end:
-            width, height = struct.unpack_from(">II", mm, png_start + 16)
+        cursor = png_start + len(PNG_MAGIC)
+        width = height = 0
+        valid = False
+        png_end = 0
 
-        textures.append(
-            TextureEntry(
-                index=idx,
-                file_offset=png_start,
-                size=png_end - png_start,
-                width=width,
-                height=height,
+        # PNG starts with a 13-byte IHDR chunk. Walk chunk lengths rather than
+        # searching for the byte string "IEND", which can occur inside image data.
+        if cursor + 8 <= file_end:
+            ihdr_len = struct.unpack_from(">I", mm, cursor)[0]
+            ihdr_type = mm[cursor + 4:cursor + 8]
+            if ihdr_len == 13 and ihdr_type == b"IHDR" and cursor + 8 + ihdr_len + 4 <= file_end:
+                width, height = struct.unpack_from(">II", mm, cursor + 8)
+                valid = 0 < width <= 65536 and 0 < height <= 65536
+                cursor += 8 + ihdr_len + 4
+
+                while valid and cursor + 12 <= file_end:
+                    length = struct.unpack_from(">I", mm, cursor)[0]
+                    chunk_type = mm[cursor + 4:cursor + 8]
+                    next_cursor = cursor + 12 + length
+                    if length > file_end or next_cursor > file_end:
+                        valid = False
+                        break
+                    cursor = next_cursor
+                    if chunk_type == b"IEND":
+                        png_end = cursor
+                        break
+
+                valid = valid and png_end > png_start
+
+        if valid:
+            textures.append(
+                TextureEntry(
+                    index=len(textures),
+                    file_offset=png_start,
+                    size=png_end - png_start,
+                    width=width,
+                    height=height,
+                )
             )
-        )
-        idx += 1
-        pos = png_end
+            pos = png_end
+        else:
+            # Continue after the signature so a false positive cannot trap the scan.
+            pos = png_start + len(PNG_MAGIC)
 
     return textures
-
 
 def scan_data_win(path: Path) -> ScanResult:
     """Memory-map data.win and parse top-level chunks plus friendly asset lists."""
@@ -429,7 +459,7 @@ class DraggableObjectItem(QGraphicsRectItem):
 class PizzaModTool(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("PizzaModTool 0.2 — Pizza Tower Modding Workbench")
+        self.setWindowTitle("PizzaModTool 0.3 — Pizza Tower Modding Workbench")
         self.resize(1240, 780)
         self.result: ScanResult | None = None
         self.custom_scripts: dict[str, str] = {
@@ -569,7 +599,7 @@ class PizzaModTool(QMainWindow):
         left_layout = QVBoxLayout(left)
         left.setMaximumWidth(300)
 
-        left_layout.addWidget(QLabel("<b>Embedded Texture Pages (TXTR)</b>"))
+        left_layout.addWidget(QLabel("<b>Embedded PNG Images (whole data.win)</b>"))
         self.texture_list = QListWidget()
         self.texture_list.currentRowChanged.connect(self.on_texture_selected)
         left_layout.addWidget(self.texture_list, 1)
@@ -592,7 +622,7 @@ class PizzaModTool(QMainWindow):
         right = QWidget()
         right_layout = QVBoxLayout(right)
         self.texture_meta_label = QLabel(
-            "Select a Texture Page from TXTR to preview its sprite sheet."
+            "Select an embedded PNG image to preview it. Images are searched across the entire data.win, not just TXTR."
         )
         right_layout.addWidget(self.texture_meta_label)
 
@@ -753,7 +783,7 @@ class PizzaModTool(QMainWindow):
         self.texture_list.clear()
         for tex in result.textures:
             self.texture_list.addItem(
-                f"Texture #{tex.index} ({tex.width}x{tex.height} — {format_bytes(tex.size)})"
+                f"Image #{tex.index} ({tex.width}x{tex.height} — {format_bytes(tex.size)})"
             )
 
         if result.rooms:
@@ -925,7 +955,7 @@ class PizzaModTool(QMainWindow):
         self.texture_scene.addPixmap(pixmap)
         self.texture_scene.setSceneRect(QRectF(pixmap.rect()))
         self.texture_meta_label.setText(
-            f"<b>Texture #{tex.index}</b> — {pixmap.width()}×{pixmap.height()}px "
+            f"<b>Embedded PNG #{tex.index}</b> — {pixmap.width()}×{pixmap.height()}px "
             f"({format_bytes(tex.size)}) at offset 0x{tex.file_offset:X}"
         )
 
