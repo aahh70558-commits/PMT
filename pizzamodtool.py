@@ -241,6 +241,36 @@ def inspect_fmod_bank(path: Path, max_strings: int = 200) -> dict:
     return result
 
 
+def parse_code_details(mm: mmap.mmap, chunk: Chunk) -> dict[str, dict]:
+    """Resolve GMS2 bytecode 15+ CODE records to their compiled payloads when safe."""
+    details = {}
+    if chunk.size < 4:
+        return details
+    count = min(struct.unpack_from("<I", mm, chunk.data_offset)[0], 50000)
+    if 4 + count * 4 > chunk.size:
+        return details
+    for index in range(count):
+        entry = struct.unpack_from("<I", mm, chunk.data_offset + 4 + index * 4)[0]
+        if not entry or entry + 16 > len(mm):
+            continue
+        name_ptr = struct.unpack_from("<I", mm, entry)[0]
+        name = read_gm_string(mm, name_ptr) or f'<code_{index}>'
+        length = struct.unpack_from("<I", mm, entry + 4)[0]
+        if length > 64 * 1024 * 1024:
+            continue
+        locals_count, args_count = struct.unpack_from("<HH", mm, entry + 8)
+        relative = struct.unpack_from("<i", mm, entry + 12)[0]
+        payload = entry + 12 + relative
+        valid = length == 0 or (0 <= payload and payload + length <= len(mm))
+        details[name] = {
+            "length": length, "locals": locals_count, "arguments": args_count & 0x7FFF,
+            "bytecode_offset": payload if valid else None,
+            "bytecode": bytes(mm[payload:payload + length]) if valid and length else b"",
+            "status": "GMS2 bytecode 15+ layout candidate" if valid else "bytecode pointer outside file"
+        }
+    return details
+
+
 def parse_textures(mm: mmap.mmap, chunk: Chunk | None = None) -> list[TextureEntry]:
     """
     Find valid embedded PNG images anywhere in data.win.
@@ -377,6 +407,7 @@ def scan_data_win(path: Path) -> ScanResult:
             sprites = parse_pointer_list_names(mm, chunk_map["SPRT"]) if "SPRT" in chunk_map else []
             objects = parse_pointer_list_names(mm, chunk_map["OBJT"]) if "OBJT" in chunk_map else []
             code_entries = parse_pointer_list_names(mm, chunk_map["CODE"]) if "CODE" in chunk_map else []
+            code_details = parse_code_details(mm, chunk_map["CODE"]) if "CODE" in chunk_map else {}
             sound_entries = parse_pointer_list_names(mm, chunk_map["SOND"]) if "SOND" in chunk_map else []
             rooms = parse_rooms(mm, chunk_map["ROOM"], objects) if "ROOM" in chunk_map else []
             # Search the whole file, not only TXTR. Some builds contain standalone PNGs
@@ -402,6 +433,7 @@ def scan_data_win(path: Path) -> ScanResult:
                 rooms=rooms,
                 code_entries=code_entries,
                 sound_entries=sound_entries,
+                code_details=code_details,
                 textures=textures,
             )
     except OSError as exc:
@@ -1266,20 +1298,38 @@ class PizzaModTool(QMainWindow):
         if kind == "custom":
             self.gml_editor.setPlainText(self.custom_scripts.get(name, ""))
         else:
-            if name not in self.custom_scripts:
-                self.custom_scripts[name] = (
-                    f"// Hook / Override for {name}\n"
-                    "// Note: data.win stores compiled GML bytecode (VM).\n"
-                    "// Write your replacement or mod script here and export to .gml:\n\n"
+            detail = self.result.code_details.get(name, {}) if self.result else {}
+            raw = detail.get("bytecode", b"")
+            if raw:
+                lines = [
+                    f"// COMPILED GAMEMAKER BYTECODE — {name}",
+                    f"// {detail.get('length', 0)} bytes | locals={detail.get('locals', 0)} | args={detail.get('arguments', 0)}",
+                    f"// Offset: 0x{detail.get('bytecode_offset', 0):X}",
+                    "// Actual compiled payload, not reconstructed GML source.",
+                    "// Displayed as 32-bit words; opcode decoding requires the exact VM version.",
+                    ""
+                ]
+                for offset in range(0, len(raw), 4):
+                    word = raw[offset:offset + 4]
+                    hex_bytes = " ".join(f"{value:02X}" for value in word)
+                    number = int.from_bytes(word.ljust(4, b"\\x00"), "little")
+                    lines.append(f"{offset:08X}  {hex_bytes:<11}  {number:08X}")
+                self.gml_editor.setPlainText("\\n".join(lines))
+            else:
+                self.gml_editor.setPlainText(
+                    f"// {name}\\n"
+                    "// No safely resolved bytecode payload was found.\\n"
+                    f"// Parser status: {detail.get('status', 'CODE metadata unavailable')}\\n"
+                    "// A CODE entry name is not the script source.\\n"
                 )
-            self.gml_editor.setPlainText(self.custom_scripts[name])
 
     def on_gml_text_changed(self):
         current = self.script_list.currentItem()
         if not current:
             return
-        _kind, name = current.data(Qt.ItemDataRole.UserRole)
-        self.custom_scripts[name] = self.gml_editor.toPlainText()
+        kind, name = current.data(Qt.ItemDataRole.UserRole)
+        if kind == 'custom':
+            self.custom_scripts[name] = self.gml_editor.toPlainText()
 
     def create_new_script(self):
         name, ok = QInputDialog.getText(
