@@ -113,7 +113,7 @@ def inspect_fmod_bank(path: Path, max_strings: int = MAX_BANK_STRINGS) -> BankRe
             if report.valid_fsbk and len(report.strings) < max_strings:
                 limit = min(size, 16 * 1024 * 1024)
                 scan = data[:limit]
-                for match in re.finditer(rb"event:/[^\\x00\\r\\n]{1,160}", scan):
+                for match in re.finditer(rb"event:/[^\x00\r\n]{1,160}", scan):
                     value = match.group(0).decode("utf-8", "replace").strip()
                     if value and value not in seen:
                         seen.add(value)
