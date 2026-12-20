@@ -420,6 +420,21 @@ class GmlHighlighter(QSyntaxHighlighter):
 # AFOM-Style Interactive Room Instance Item
 # ---------------------------------------------------------------------------
 
+class RoomCanvasView(QGraphicsView):
+    """Canvas that places the selected palette object on a normal left-click."""
+    def __init__(self, scene, on_canvas_click=None, parent=None):
+        super().__init__(scene, parent)
+        self.on_canvas_click = on_canvas_click
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.on_canvas_click:
+            point = event.position().toPoint()
+            hit = self.itemAt(point)
+            if not isinstance(hit, DraggableObjectItem):
+                self.on_canvas_click(self.mapToScene(point))
+        super().mousePressEvent(event)
+
+
 class DraggableObjectItem(QGraphicsRectItem):
     def __init__(self, instance: RoomInstance, grid_size: int = 32, on_select=None, on_context_menu=None):
         super().__init__(0, 0, 32, 32)
@@ -622,7 +637,7 @@ class PizzaModTool(QMainWindow):
         right_layout.addLayout(toolbar)
 
         self.room_scene = QGraphicsScene()
-        self.room_view = QGraphicsView(self.room_scene)
+        self.room_view = RoomCanvasView(self.room_scene, self.place_selected_object_at)
         self.room_view.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.room_view.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
         self.room_view.setBackgroundBrush(QColor("#1E1E24"))
@@ -917,6 +932,23 @@ class PizzaModTool(QMainWindow):
             f"Selected Instance: <b>{inst.object_name}</b> | ID: {inst.inst_id} | "
             f"X: {inst.x}, Y: {inst.y}"
         )
+
+    def place_selected_object_at(self, position: QPointF):
+        if not self.current_room:
+            return
+        item = self.object_list.currentItem()
+        if not item:
+            self.statusBar().showMessage("Select an object in the Object Palette, then left-click the room to place it.")
+            return
+        obj_idx, obj_name = item.data(Qt.ItemDataRole.UserRole)
+        grid = self.grid_spin.value()
+        x = int(round(position.x() / grid) * grid)
+        y = int(round(position.y() / grid) * grid)
+        self._next_instance_id = max(self._next_instance_id + 1, 100000 + len(self.current_room.instances) + 1)
+        inst = RoomInstance(inst_id=self._next_instance_id, object_index=obj_idx, object_name=obj_name, x=x, y=y)
+        self.current_room.instances.append(inst)
+        self.refresh_room_canvas()
+        self.statusBar().showMessage(f"Placed {obj_name} in {self.current_room.name} at ({x}, {y}).")
 
     def place_selected_object(self):
         if not self.current_room:
