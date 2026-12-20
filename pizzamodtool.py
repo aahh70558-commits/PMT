@@ -1,0 +1,1073 @@
+#!/usr/bin/env python3
+"""
+PizzaModTool (PMT) 0.2
+A Pizza Tower / GameMaker data.win Inspector, Texture Viewer, GML Editor & Room Previewer.
+
+Requirements:
+    python -m pip install PySide6
+
+Run:
+    python pizzamodtool.py
+    python pizzamodtool.py /path/to/data.win
+"""
+
+from __future__ import annotations
+
+import json
+import mmap
+import re
+import struct
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QRectF, QPointF
+from PySide6.QtGui import (
+    QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap,
+    QSyntaxHighlighter, QTextCharFormat
+)
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QFileDialog, QGraphicsItem, QGraphicsRectItem,
+    QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout,
+    QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+    QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget
+)
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_IEND = b"IEND\xaeB`\x82"
+
+
+# ---------------------------------------------------------------------------
+# Data Models
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Chunk:
+    name: str
+    offset: int          # Offset of chunk header from start of file
+    data_offset: int     # Offset of chunk payload from start of file
+    size: int            # Payload size in bytes
+
+
+@dataclass
+class RoomInstance:
+    inst_id: int
+    object_index: int
+    object_name: str
+    x: int
+    y: int
+    scale_x: float = 1.0
+    scale_y: float = 1.0
+
+
+@dataclass
+class RoomInfo:
+    index: int
+    name: str
+    offset: int
+    width: int = 960
+    height: int = 540
+    instances: list[RoomInstance] = field(default_factory=list)
+
+
+@dataclass
+class TextureEntry:
+    index: int
+    file_offset: int
+    size: int
+    width: int = 0
+    height: int = 0
+
+
+@dataclass
+class ScanResult:
+    path: Path
+    file_size: int
+    form_size: int | None
+    chunks: list[Chunk]
+    warnings: list[str]
+    strings: dict[int, str] = field(default_factory=dict)
+    sprites: list[str] = field(default_factory=list)
+    objects: list[str] = field(default_factory=list)
+    rooms: list[RoomInfo] = field(default_factory=list)
+    code_entries: list[str] = field(default_factory=list)
+    textures: list[TextureEntry] = field(default_factory=list)
+
+
+class DataWinError(Exception):
+    """Raised when a data.win file cannot be scanned safely."""
+
+
+# ---------------------------------------------------------------------------
+# Binary Parsing Helpers (GameMaker FORM / IFF)
+# ---------------------------------------------------------------------------
+
+def read_gm_string(mm: mmap.mmap, string_ptr: int) -> str:
+    """Resolve a GameMaker STRG pointer (points to char data; length is at ptr - 4)."""
+    if string_ptr < 4 or string_ptr >= len(mm):
+        return ""
+    length = struct.unpack_from("<I", mm, string_ptr - 4)[0]
+    if length > 100_000 or string_ptr + length > len(mm):
+        return ""
+    raw = mm[string_ptr:string_ptr + length]
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_pointer_list_names(mm: mmap.mmap, chunk: Chunk) -> list[str]:
+    """Read a standard GM chunk list: [count: u32][ptr0: u32]... where first u32 at ptr is name_ptr."""
+    if chunk.size < 4:
+        return []
+    count = struct.unpack_from("<I", mm, chunk.data_offset)[0]
+    max_possible = (chunk.size - 4) // 4
+    count = min(count, max_possible, 50_000)
+
+    names: list[str] = []
+    for i in range(count):
+        entry_ptr = struct.unpack_from("<I", mm, chunk.data_offset + 4 + i * 4)[0]
+        if entry_ptr == 0 or entry_ptr + 4 > len(mm):
+            names.append(f"<entry_{i}>")
+            continue
+        name_ptr = struct.unpack_from("<I", mm, entry_ptr)[0]
+        resolved = read_gm_string(mm, name_ptr)
+        names.append(resolved if resolved else f"<unnamed_{i}>")
+    return names
+
+
+def parse_rooms(mm: mmap.mmap, chunk: Chunk, object_names: list[str]) -> list[RoomInfo]:
+    """Extract room names, dimensions, and basic instance placements from the ROOM chunk."""
+    if chunk.size < 4:
+        return []
+    count = struct.unpack_from("<I", mm, chunk.data_offset)[0]
+    max_possible = (chunk.size - 4) // 4
+    count = min(count, max_possible, 10_000)
+
+    rooms: list[RoomInfo] = []
+    for i in range(count):
+        room_ptr = struct.unpack_from("<I", mm, chunk.data_offset + 4 + i * 4)[0]
+        if room_ptr == 0 or room_ptr + 24 > len(mm):
+            continue
+
+        name_ptr = struct.unpack_from("<I", mm, room_ptr)[0]
+        name = read_gm_string(mm, name_ptr) or f"room_{i}"
+
+        # Standard GM Room header layout:
+        # +0x00: Name ptr (4), +0x04: Caption ptr (4), +0x08: Width (4), +0x0C: Height (4)
+        width, height = struct.unpack_from("<II", mm, room_ptr + 8)
+        if not (64 <= width <= 100_000 and 64 <= height <= 100_000):
+            width, height = 960, 540
+
+        instances: list[RoomInstance] = []
+        # +0x24: Pointer to GameObjects (Instances) list in standard GM rooms
+        if room_ptr + 40 <= len(mm):
+            inst_list_ptr = struct.unpack_from("<I", mm, room_ptr + 0x24)[0]
+            if chunk.data_offset <= inst_list_ptr < chunk.data_offset + chunk.size - 4:
+                inst_count = struct.unpack_from("<I", mm, inst_list_ptr)[0]
+                if 0 < inst_count <= 5000 and inst_list_ptr + 4 + inst_count * 4 <= len(mm):
+                    for j in range(inst_count):
+                        inst_ptr = struct.unpack_from("<I", mm, inst_list_ptr + 4 + j * 4)[0]
+                        if inst_ptr + 20 <= len(mm):
+                            ix, iy, obj_idx, inst_id = struct.unpack_from("<iiIi", mm, inst_ptr)
+                            obj_name = (
+                                object_names[obj_idx]
+                                if 0 <= obj_idx < len(object_names)
+                                else f"obj_{obj_idx}"
+                            )
+                            instances.append(
+                                RoomInstance(
+                                    inst_id=inst_id,
+                                    object_index=obj_idx,
+                                    object_name=obj_name,
+                                    x=ix,
+                                    y=iy,
+                                )
+                            )
+
+        rooms.append(
+            RoomInfo(
+                index=i,
+                name=name,
+                offset=room_ptr,
+                width=width,
+                height=height,
+                instances=instances,
+            )
+        )
+    return rooms
+
+
+def parse_textures(mm: mmap.mmap, chunk: Chunk) -> list[TextureEntry]:
+    """Scan the TXTR chunk for embedded PNG texture atlases."""
+    textures: list[TextureEntry] = []
+    start = chunk.data_offset
+    end = chunk.data_offset + chunk.size
+    pos = start
+
+    idx = 0
+    while pos < end:
+        png_start = mm.find(PNG_MAGIC, pos, end)
+        if png_start == -1:
+            break
+        png_end = mm.find(PNG_IEND, png_start, end)
+        if png_end == -1:
+            break
+        png_end += len(PNG_IEND)
+
+        width, height = 0, 0
+        if png_start + 24 <= end:
+            width, height = struct.unpack_from(">II", mm, png_start + 16)
+
+        textures.append(
+            TextureEntry(
+                index=idx,
+                file_offset=png_start,
+                size=png_end - png_start,
+                width=width,
+                height=height,
+            )
+        )
+        idx += 1
+        pos = png_end
+
+    return textures
+
+
+def scan_data_win(path: Path) -> ScanResult:
+    """Memory-map data.win and parse top-level chunks plus friendly asset lists."""
+    try:
+        file_size = path.stat().st_size
+    except OSError as exc:
+        raise DataWinError(f"Could not stat file: {exc}") from exc
+
+    if file_size < 8:
+        raise DataWinError("File is too small to contain a FORM header.")
+
+    try:
+        with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            if mm[:4] != b"FORM":
+                found = mm[:4].decode("ascii", errors="replace")
+                raise DataWinError(
+                    f"Expected a GameMaker FORM container, but the first four bytes are {found!r}."
+                )
+
+            form_size = struct.unpack_from("<I", mm, 4)[0]
+            chunks: list[Chunk] = []
+            chunk_map: dict[str, Chunk] = {}
+            warnings: list[str] = []
+
+            offset = 8
+            while offset < file_size:
+                remaining = file_size - offset
+                if remaining < 8:
+                    if any(mm[offset:]):
+                        warnings.append(
+                            f"{remaining} trailing byte(s) at offset 0x{offset:X}."
+                        )
+                    break
+
+                raw_name = mm[offset:offset + 4]
+                name = raw_name.decode("ascii", errors="replace")
+                size = struct.unpack_from("<I", mm, offset + 4)[0]
+                payload_offset = offset + 8
+                end_offset = payload_offset + size
+
+                if not all(32 <= b <= 126 for b in raw_name):
+                    warnings.append(
+                        f"Non-printable chunk ID at offset 0x{offset:X}; stopped scanning."
+                    )
+                    break
+
+                if end_offset > file_size:
+                    warnings.append(
+                        f"Chunk {name!r} at 0x{offset:X} extends past EOF; stopped scanning."
+                    )
+                    break
+
+                c = Chunk(name, offset, payload_offset, size)
+                chunks.append(c)
+                chunk_map[name] = c
+                offset = end_offset
+
+            if form_size and form_size + 8 != file_size:
+                warnings.append(
+                    f"FORM length field is {form_size:,}; file size is {file_size:,}."
+                )
+
+            sprites = parse_pointer_list_names(mm, chunk_map["SPRT"]) if "SPRT" in chunk_map else []
+            objects = parse_pointer_list_names(mm, chunk_map["OBJT"]) if "OBJT" in chunk_map else []
+            code_entries = parse_pointer_list_names(mm, chunk_map["CODE"]) if "CODE" in chunk_map else []
+            rooms = parse_rooms(mm, chunk_map["ROOM"], objects) if "ROOM" in chunk_map else []
+            textures = parse_textures(mm, chunk_map["TXTR"]) if "TXTR" in chunk_map else []
+
+            return ScanResult(
+                path=path,
+                file_size=file_size,
+                form_size=form_size,
+                chunks=chunks,
+                warnings=warnings,
+                sprites=sprites,
+                objects=objects,
+                rooms=rooms,
+                code_entries=code_entries,
+                textures=textures,
+            )
+    except OSError as exc:
+        raise DataWinError(f"Could not read file: {exc}") from exc
+
+
+def format_bytes(value: int) -> str:
+    if value < 1024:
+        return f"{value} B"
+    if value < 1024 * 1024:
+        return f"{value / 1024:.2f} KiB"
+    if value < 1024 * 1024 * 1024:
+        return f"{value / (1024 * 1024):.2f} MiB"
+    return f"{value / (1024 * 1024 * 1024):.2f} GiB"
+
+
+# ---------------------------------------------------------------------------
+# GML Syntax Highlighter
+# ---------------------------------------------------------------------------
+
+class GmlHighlighter(QSyntaxHighlighter):
+    KEYWORDS = {
+        "if", "else", "for", "while", "do", "until", "repeat", "switch",
+        "case", "default", "break", "continue", "return", "exit", "with",
+        "var", "globalvar", "enum", "function", "constructor", "new",
+        "true", "false", "noone", "self", "other", "all", "global", "local"
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rules: list[tuple[re.Pattern, QTextCharFormat]] = []
+
+        kw_fmt = QTextCharFormat()
+        kw_fmt.setForeground(QColor("#569CD6"))
+        kw_fmt.setFontWeight(QFont.Weight.Bold)
+        kw_pattern = r"\b(" + "|".join(self.KEYWORDS) + r")\b"
+        self.rules.append((re.compile(kw_pattern), kw_fmt))
+
+        num_fmt = QTextCharFormat()
+        num_fmt.setForeground(QColor("#B5CEA8"))
+        self.rules.append((re.compile(r"\b\d+(\.\d+)?\b"), num_fmt))
+
+        str_fmt = QTextCharFormat()
+        str_fmt.setForeground(QColor("#CE9178"))
+        self.rules.append((re.compile(r'("[^"\n]*"|\'[^\'\n]*\')'), str_fmt))
+
+        comment_fmt = QTextCharFormat()
+        comment_fmt.setForeground(QColor("#6A9955"))
+        self.rules.append((re.compile(r"//[^\n]*"), comment_fmt))
+
+    def highlightBlock(self, text: str):
+        for pattern, fmt in self.rules:
+            for match in pattern.finditer(text):
+                self.setFormat(match.start(), match.end() - match.start(), fmt)
+
+
+# ---------------------------------------------------------------------------
+# AFOM-Style Interactive Room Instance Item
+# ---------------------------------------------------------------------------
+
+class DraggableObjectItem(QGraphicsRectItem):
+    def __init__(self, instance: RoomInstance, grid_size: int = 32, on_select=None):
+        super().__init__(0, 0, 32, 32)
+        self.instance = instance
+        self.grid_size = grid_size
+        self.on_select = on_select
+
+        self.setPos(instance.x, instance.y)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+
+        # Color-code common Pizza Tower object prefixes
+        name = instance.object_name.lower()
+        if "player" in name or "peppino" in name or "noise" in name:
+            fill = QColor(235, 80, 80, 190)
+        elif "solid" in name or "wall" in name or "slope" in name:
+            fill = QColor(90, 140, 220, 160)
+        elif "baddie" in name or "enemy" in name or "cheeseslime" in name:
+            fill = QColor(140, 210, 90, 190)
+        elif "collect" in name or "topping" in name or "pizza" in name:
+            fill = QColor(245, 195, 65, 190)
+        else:
+            fill = QColor(180, 120, 220, 175)
+
+        self.setBrush(fill)
+        self.setPen(QPen(Qt.GlobalColor.white, 1))
+        self.setToolTip(f"{instance.object_name} (ID: {instance.inst_id})")
+
+        label = QGraphicsSimpleTextItem(instance.object_name[:14], self)
+        label.setBrush(Qt.GlobalColor.white)
+        font = QFont("Sans", 7)
+        label.setFont(font)
+        label.setPos(2, -12)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange and self.scene():
+            new_pos: QPointF = value
+            if self.grid_size > 1:
+                x = round(new_pos.x() / self.grid_size) * self.grid_size
+                y = round(new_pos.y() / self.grid_size) * self.grid_size
+                new_pos = QPointF(x, y)
+            self.instance.x = int(new_pos.x())
+            self.instance.y = int(new_pos.y())
+            if self.on_select:
+                self.on_select(self.instance)
+            return new_pos
+        elif change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged and value:
+            if self.on_select:
+                self.on_select(self.instance)
+        return super().itemChange(change, value)
+
+
+# ---------------------------------------------------------------------------
+# Main Window
+# ---------------------------------------------------------------------------
+
+class PizzaModTool(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("PizzaModTool 0.2 — Pizza Tower Modding Workbench")
+        self.resize(1240, 780)
+        self.result: ScanResult | None = None
+        self.custom_scripts: dict[str, str] = {
+            "gml_Object_obj_player_Step_0 (Sample)": (
+                "// Sample Pizza Tower GML Hook\n"
+                'if (keyboard_check_pressed(ord("K"))) {\n'
+                "    // Give instant Mach 3 speed\n"
+                "    movespeed = 16;\n"
+                "    state = states.mach3;\n"
+                "}\n"
+            )
+        }
+        self.current_room: RoomInfo | None = None
+
+        self._build_ui()
+        self._build_menu()
+
+    def _build_ui(self):
+        central = QWidget()
+        root = QVBoxLayout(central)
+
+        # Top file bar
+        top = QHBoxLayout()
+        self.open_button = QPushButton("Open data.win")
+        self.open_button.clicked.connect(self.open_dialog)
+        top.addWidget(self.open_button)
+
+        self.path_label = QLabel(
+            "No data.win loaded — Open Pizza Tower's data.win to inspect rooms, textures & GML"
+        )
+        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        top.addWidget(self.path_label, 1)
+        root.addLayout(top)
+
+        # Main Tabs
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, 1)
+
+        self.tabs.addTab(self._build_room_tab(), "Room Editor (AFOM-style)")
+        self.tabs.addTab(self._build_textures_tab(), "Textures & Sprites")
+        self.tabs.addTab(self._build_gml_tab(), "GML Scripts")
+        self.tabs.addTab(self._build_chunks_tab(), "Raw Chunks (FORM)")
+
+        self.setCentralWidget(central)
+        self.statusBar().showMessage("Ready — Read-only safe mode active.")
+
+    # --- Tab 1: Room Editor (AFOM-style) ---
+    def _build_room_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QHBoxLayout(tab)
+
+        # Left sidebar: Room list & Object palette
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_panel.setMaximumWidth(280)
+
+        left_layout.addWidget(QLabel("<b>Rooms in data.win</b>"))
+        self.room_search = QLineEdit()
+        self.room_search.setPlaceholderText("Filter rooms (e.g. tower_1, entrance)...")
+        self.room_search.textChanged.connect(self.filter_rooms)
+        left_layout.addWidget(self.room_search)
+
+        self.room_list = QListWidget()
+        self.room_list.currentRowChanged.connect(self.on_room_selected)
+        left_layout.addWidget(self.room_list, 2)
+
+        left_layout.addWidget(QLabel("<b>Object Palette (Place in Room)</b>"))
+        self.obj_search = QLineEdit()
+        self.obj_search.setPlaceholderText("Filter objects (e.g. obj_solid)...")
+        self.obj_search.textChanged.connect(self.filter_objects)
+        left_layout.addWidget(self.obj_search)
+
+        self.object_list = QListWidget()
+        left_layout.addWidget(self.object_list, 2)
+
+        self.add_obj_btn = QPushButton("+ Place Selected Object in Room")
+        self.add_obj_btn.clicked.connect(self.place_selected_object)
+        left_layout.addWidget(self.add_obj_btn)
+
+        layout.addWidget(left_panel)
+
+        # Right area: Toolbar + Interactive Graphics Canvas
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+
+        toolbar = QHBoxLayout()
+        self.room_info_label = QLabel("Select a room on the left to view or edit instances.")
+        toolbar.addWidget(self.room_info_label, 1)
+
+        toolbar.addWidget(QLabel("Grid:"))
+        self.grid_spin = QSpinBox()
+        self.grid_spin.setRange(1, 128)
+        self.grid_spin.setValue(32)
+        self.grid_spin.valueChanged.connect(self.refresh_room_canvas)
+        toolbar.addWidget(self.grid_spin)
+
+        self.show_grid_chk = QCheckBox("Show Grid")
+        self.show_grid_chk.setChecked(True)
+        self.show_grid_chk.toggled.connect(self.refresh_room_canvas)
+        toolbar.addWidget(self.show_grid_chk)
+
+        zoom_in_btn = QPushButton("Zoom +")
+        zoom_in_btn.clicked.connect(lambda: self.room_view.scale(1.25, 1.25))
+        toolbar.addWidget(zoom_in_btn)
+
+        zoom_out_btn = QPushButton("Zoom -")
+        zoom_out_btn.clicked.connect(lambda: self.room_view.scale(0.8, 0.8))
+        toolbar.addWidget(zoom_out_btn)
+
+        export_room_btn = QPushButton("Export Room JSON")
+        export_room_btn.clicked.connect(self.export_room_json)
+        toolbar.addWidget(export_room_btn)
+
+        right_layout.addLayout(toolbar)
+
+        self.room_scene = QGraphicsScene()
+        self.room_view = QGraphicsView(self.room_scene)
+        self.room_view.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.room_view.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+        self.room_view.setBackgroundBrush(QColor("#1E1E24"))
+        right_layout.addWidget(self.room_view, 1)
+
+        self.inst_inspector_label = QLabel(
+            "Instance Inspector: Click any object box on the canvas to inspect/move it."
+        )
+        right_layout.addWidget(self.inst_inspector_label)
+
+        layout.addWidget(right_panel, 1)
+        return tab
+
+    # --- Tab 2: Textures & Sprites ---
+    def _build_textures_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QHBoxLayout(tab)
+
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left.setMaximumWidth(300)
+
+        left_layout.addWidget(QLabel("<b>Embedded Texture Pages (TXTR)</b>"))
+        self.texture_list = QListWidget()
+        self.texture_list.currentRowChanged.connect(self.on_texture_selected)
+        left_layout.addWidget(self.texture_list, 1)
+
+        self.export_tex_btn = QPushButton("Export Selected Texture as PNG")
+        self.export_tex_btn.clicked.connect(self.export_selected_texture)
+        left_layout.addWidget(self.export_tex_btn)
+
+        left_layout.addWidget(QLabel("<b>Sprites in data.win (SPRT)</b>"))
+        self.sprite_search = QLineEdit()
+        self.sprite_search.setPlaceholderText("Filter sprites (e.g. spr_player)...")
+        self.sprite_search.textChanged.connect(self.filter_sprites)
+        left_layout.addWidget(self.sprite_search)
+
+        self.sprite_list = QListWidget()
+        left_layout.addWidget(self.sprite_list, 1)
+
+        layout.addWidget(left)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        self.texture_meta_label = QLabel(
+            "Select a Texture Page from TXTR to preview its sprite sheet."
+        )
+        right_layout.addWidget(self.texture_meta_label)
+
+        self.texture_scene = QGraphicsScene()
+        self.texture_view = QGraphicsView(self.texture_scene)
+        self.texture_view.setBackgroundBrush(QColor("#252526"))
+        right_layout.addWidget(self.texture_view, 1)
+
+        layout.addWidget(right, 1)
+        return tab
+
+    # --- Tab 3: GML Script Editor ---
+    def _build_gml_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QHBoxLayout(tab)
+
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left.setMaximumWidth(300)
+
+        left_layout.addWidget(QLabel("<b>Scripts & Code Entries (CODE)</b>"))
+        self.script_search = QLineEdit()
+        self.script_search.setPlaceholderText("Filter scripts (e.g. gml_Object_obj_player)...")
+        self.script_search.textChanged.connect(self.filter_scripts)
+        left_layout.addWidget(self.script_search)
+
+        self.script_list = QListWidget()
+        self.script_list.currentItemChanged.connect(self.on_script_selected)
+        left_layout.addWidget(self.script_list, 1)
+
+        new_btn = QPushButton("+ New GML Script")
+        new_btn.clicked.connect(self.create_new_script)
+        left_layout.addWidget(new_btn)
+
+        save_gml_btn = QPushButton("Save / Export .gml File")
+        save_gml_btn.clicked.connect(self.export_current_gml)
+        left_layout.addWidget(save_gml_btn)
+
+        layout.addWidget(left)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        self.script_header_label = QLabel("<b>GML Script Editor</b>")
+        right_layout.addWidget(self.script_header_label)
+
+        self.gml_editor = QPlainTextEdit()
+        self.gml_editor.setFont(QFont("Consolas", 11))
+        self.gml_editor.setStyleSheet("background-color: #1E1E1E; color: #D4D4D4;")
+        self.gml_editor.textChanged.connect(self.on_gml_text_changed)
+        self.highlighter = GmlHighlighter(self.gml_editor.document())
+        right_layout.addWidget(self.gml_editor, 1)
+
+        layout.addWidget(right, 1)
+        return tab
+
+    # --- Tab 4: Original Raw Chunks Inspector ---
+    def _build_chunks_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        self.summary = QLabel(
+            "Open a Pizza Tower data.win file to inspect its top-level FORM chunks."
+        )
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(
+            ["Chunk ID", "Header offset", "Payload size", "Payload offset"]
+        )
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self.show_selected_chunk)
+        splitter.addWidget(self.table)
+
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setFont(QFont("monospace", 10))
+        splitter.addWidget(self.details)
+        splitter.setSizes([380, 240])
+
+        layout.addWidget(splitter, 1)
+        return tab
+
+    def _build_menu(self):
+        file_menu = self.menuBar().addMenu("&File")
+        open_action = QAction("&Open data.win…", self)
+        open_action.setShortcut("Ctrl+O")
+        open_action.triggered.connect(self.open_dialog)
+        file_menu.addAction(open_action)
+
+        exit_action = QAction("E&xit", self)
+        exit_action.setShortcut("Ctrl+Q")
+        exit_action.triggered.connect(self.close)
+        file_menu.addAction(exit_action)
+
+    # -----------------------------------------------------------------------
+    # File Loading & Populating Views
+    # -----------------------------------------------------------------------
+
+    def open_dialog(self):
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Pizza Tower data.win",
+            str(Path.home()),
+            "GameMaker data files (data.win *.win);;All files (*)"
+        )
+        if filename:
+            self.load_file(Path(filename))
+
+    def load_file(self, path: Path):
+        try:
+            result = scan_data_win(path)
+        except DataWinError as exc:
+            QMessageBox.critical(self, "Could not open data.win", str(exc))
+            return
+
+        self.result = result
+        self.path_label.setText(
+            f"{path} ({format_bytes(result.file_size)} | "
+            f"{len(result.rooms)} Rooms, {len(result.sprites)} Sprites, "
+            f"{len(result.textures)} Texture Sheets, {len(result.code_entries)} Scripts)"
+        )
+
+        # Populate Chunks table
+        self.table.setRowCount(0)
+        for chunk in result.chunks:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            values = [
+                chunk.name,
+                f"0x{chunk.offset:X}",
+                f"{chunk.size:,} ({format_bytes(chunk.size)})",
+                f"0x{chunk.data_offset:X}",
+            ]
+            for col, val in enumerate(values):
+                item = QTableWidgetItem(val)
+                if col in (1, 2, 3):
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                self.table.setItem(row, col, item)
+
+        self.summary.setText(
+            f"<b>{path.name}</b> — {format_bytes(result.file_size)} — "
+            f"{len(result.chunks)} chunks found."
+        )
+
+        # Populate Rooms, Objects, Sprites, Textures, Scripts
+        self.filter_rooms()
+        self.filter_objects()
+        self.filter_sprites()
+        self.filter_scripts()
+
+        self.texture_list.clear()
+        for tex in result.textures:
+            self.texture_list.addItem(
+                f"Texture #{tex.index} ({tex.width}x{tex.height} — {format_bytes(tex.size)})"
+            )
+
+        if result.rooms:
+            self.room_list.setCurrentRow(0)
+        if result.textures:
+            self.texture_list.setCurrentRow(0)
+        if result.chunks:
+            self.table.selectRow(0)
+
+        self.statusBar().showMessage(f"Loaded {path.name} successfully.")
+
+    # -----------------------------------------------------------------------
+    # Room Editor Actions
+    # -----------------------------------------------------------------------
+
+    def filter_rooms(self):
+        self.room_list.clear()
+        if not self.result:
+            return
+        query = self.room_search.text().strip().lower()
+        for room in self.result.rooms:
+            if not query or query in room.name.lower():
+                item = QListWidgetItem(f"{room.name} ({room.width}x{room.height})")
+                item.setData(Qt.ItemDataRole.UserRole, room)
+                self.room_list.addItem(item)
+
+    def filter_objects(self):
+        self.object_list.clear()
+        if not self.result:
+            return
+        query = self.obj_search.text().strip().lower()
+        for idx, name in enumerate(self.result.objects):
+            if not query or query in name.lower():
+                item = QListWidgetItem(name)
+                item.setData(Qt.ItemDataRole.UserRole, (idx, name))
+                self.object_list.addItem(item)
+
+    def on_room_selected(self, row: int):
+        if row < 0:
+            return
+        item = self.room_list.item(row)
+        if not item:
+            return
+        self.current_room = item.data(Qt.ItemDataRole.UserRole)
+        self.refresh_room_canvas()
+
+    def refresh_room_canvas(self):
+        self.room_scene.clear()
+        if not self.current_room:
+            return
+
+        room = self.current_room
+        grid = self.grid_spin.value()
+
+        # Room bounds
+        bounds = QGraphicsRectItem(0, 0, room.width, room.height)
+        bounds.setPen(QPen(QColor("#FF9900"), 2))
+        bounds.setBrush(QColor("#14141A"))
+        self.room_scene.addItem(bounds)
+
+        # Draw grid lines
+        if self.show_grid_chk.isChecked() and grid >= 8:
+            grid_pen = QPen(QColor(255, 255, 255, 18), 1)
+            for x in range(0, room.width + 1, grid):
+                self.room_scene.addLine(x, 0, x, room.height, grid_pen)
+            for y in range(0, room.height + 1, grid):
+                self.room_scene.addLine(0, y, room.width, y, grid_pen)
+
+        # Draw instances
+        for inst in room.instances:
+            box = DraggableObjectItem(inst, grid_size=grid, on_select=self.on_instance_selected)
+            self.room_scene.addItem(box)
+
+        self.room_scene.setSceneRect(-64, -64, room.width + 128, room.height + 128)
+        self.room_info_label.setText(
+            f"<b>{room.name}</b> — {room.width}×{room.height}px — {len(room.instances)} object(s)"
+        )
+
+    def on_instance_selected(self, inst: RoomInstance):
+        self.inst_inspector_label.setText(
+            f"Selected Instance: <b>{inst.object_name}</b> | ID: {inst.inst_id} | "
+            f"X: {inst.x}, Y: {inst.y}"
+        )
+
+    def place_selected_object(self):
+        if not self.current_room:
+            QMessageBox.information(self, "No Room Selected", "Please select a room first.")
+            return
+        item = self.object_list.currentItem()
+        if not item:
+            QMessageBox.information(
+                self, "No Object Selected", "Select an object from the Object Palette."
+            )
+            return
+
+        obj_idx, obj_name = item.data(Qt.ItemDataRole.UserRole)
+        new_id = 100000 + len(self.current_room.instances) + 1
+        inst = RoomInstance(
+            inst_id=new_id,
+            object_index=obj_idx,
+            object_name=obj_name,
+            x=64,
+            y=64,
+        )
+        self.current_room.instances.append(inst)
+        self.refresh_room_canvas()
+        self.statusBar().showMessage(f"Placed {obj_name} in {self.current_room.name} at (64, 64).")
+
+    def export_room_json(self):
+        if not self.current_room:
+            return
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Room Layout JSON",
+            f"{self.current_room.name}.json",
+            "JSON files (*.json)"
+        )
+        if not out_path:
+            return
+        payload = {
+            "room_name": self.current_room.name,
+            "width": self.current_room.width,
+            "height": self.current_room.height,
+            "instances": [
+                {
+                    "id": i.inst_id,
+                    "object": i.object_name,
+                    "x": i.x,
+                    "y": i.y,
+                }
+                for i in self.current_room.instances
+            ],
+        }
+        Path(out_path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        self.statusBar().showMessage(f"Exported room layout to {out_path}")
+
+    # -----------------------------------------------------------------------
+    # Textures & Sprites Actions
+    # -----------------------------------------------------------------------
+
+    def filter_sprites(self):
+        self.sprite_list.clear()
+        if not self.result:
+            return
+        query = self.sprite_search.text().strip().lower()
+        for name in self.result.sprites:
+            if not query or query in name.lower():
+                self.sprite_list.addItem(name)
+
+    def on_texture_selected(self, row: int):
+        if not self.result or row < 0 or row >= len(self.result.textures):
+            return
+        tex = self.result.textures[row]
+        try:
+            with self.result.path.open("rb") as f:
+                f.seek(tex.file_offset)
+                png_bytes = f.read(tex.size)
+        except OSError as exc:
+            self.texture_meta_label.setText(f"Failed to read texture: {exc}")
+            return
+
+        image = QImage.fromData(png_bytes, "PNG")
+        if image.isNull():
+            self.texture_meta_label.setText("Could not decode PNG data for this texture page.")
+            return
+
+        self.texture_scene.clear()
+        pixmap = QPixmap.fromImage(image)
+        self.texture_scene.addPixmap(pixmap)
+        self.texture_scene.setSceneRect(QRectF(pixmap.rect()))
+        self.texture_meta_label.setText(
+            f"<b>Texture #{tex.index}</b> — {pixmap.width()}×{pixmap.height()}px "
+            f"({format_bytes(tex.size)}) at offset 0x{tex.file_offset:X}"
+        )
+
+    def export_selected_texture(self):
+        row = self.texture_list.currentRow()
+        if not self.result or row < 0 or row >= len(self.result.textures):
+            return
+        tex = self.result.textures[row]
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Texture PNG",
+            f"pizza_tower_txtr_{tex.index}.png",
+            "PNG Images (*.png)"
+        )
+        if not out_path:
+            return
+        with self.result.path.open("rb") as f:
+            f.seek(tex.file_offset)
+            Path(out_path).write_bytes(f.read(tex.size))
+        self.statusBar().showMessage(f"Saved texture to {out_path}")
+
+    # -----------------------------------------------------------------------
+    # GML Script Editor Actions
+    # -----------------------------------------------------------------------
+
+    def filter_scripts(self):
+        self.script_list.clear()
+        query = self.script_search.text().strip().lower()
+
+        for name in self.custom_scripts:
+            if not query or query in name.lower():
+                item = QListWidgetItem(f"[Custom] {name}")
+                item.setData(Qt.ItemDataRole.UserRole, ("custom", name))
+                self.script_list.addItem(item)
+
+        if self.result:
+            for name in self.result.code_entries:
+                if not query or query in name.lower():
+                    item = QListWidgetItem(name)
+                    item.setData(Qt.ItemDataRole.UserRole, ("datawin", name))
+                    self.script_list.addItem(item)
+
+    def on_script_selected(self, current: QListWidgetItem | None, _previous):
+        if not current:
+            return
+        kind, name = current.data(Qt.ItemDataRole.UserRole)
+        self.script_header_label.setText(f"<b>Editing:</b> {name}")
+        if kind == "custom":
+            self.gml_editor.setPlainText(self.custom_scripts.get(name, ""))
+        else:
+            if name not in self.custom_scripts:
+                self.custom_scripts[name] = (
+                    f"// Hook / Override for {name}\n"
+                    "// Note: data.win stores compiled GML bytecode (VM).\n"
+                    "// Write your replacement or mod script here and export to .gml:\n\n"
+                )
+            self.gml_editor.setPlainText(self.custom_scripts[name])
+
+    def on_gml_text_changed(self):
+        current = self.script_list.currentItem()
+        if not current:
+            return
+        _kind, name = current.data(Qt.ItemDataRole.UserRole)
+        self.custom_scripts[name] = self.gml_editor.toPlainText()
+
+    def create_new_script(self):
+        name, ok = QInputDialog.getText(
+            self,
+            "New GML Script",
+            "Enter script name (e.g. gml_GlobalScript_scr_custom_move):"
+        )
+        if ok and name.strip():
+            clean = name.strip()
+            self.custom_scripts[clean] = f"// {clean}\n"
+            self.filter_scripts()
+
+    def export_current_gml(self):
+        current = self.script_list.currentItem()
+        default_name = "custom_script.gml"
+        if current:
+            _kind, name = current.data(Qt.ItemDataRole.UserRole)
+            default_name = f"{name.replace(' ', '_')}.gml"
+
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export GML Script",
+            default_name,
+            "GameMaker Language (*.gml);;All files (*)"
+        )
+        if out_path:
+            Path(out_path).write_text(self.gml_editor.toPlainText(), encoding="utf-8")
+            self.statusBar().showMessage(f"Exported GML script to {out_path}")
+
+    # -----------------------------------------------------------------------
+    # Raw Chunk Hex Preview
+    # -----------------------------------------------------------------------
+
+    def show_selected_chunk(self):
+        if self.result is None:
+            return
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self.result.chunks):
+            return
+
+        chunk = self.result.chunks[row]
+        try:
+            with self.result.path.open("rb") as file:
+                file.seek(chunk.data_offset)
+                preview = file.read(min(chunk.size, 128))
+        except OSError as exc:
+            self.details.setPlainText(f"Could not read chunk preview: {exc}")
+            return
+
+        hex_lines = []
+        for start in range(0, len(preview), 16):
+            part = preview[start:start + 16]
+            hex_part = " ".join(f"{byte:02X}" for byte in part)
+            ascii_part = "".join(chr(byte) if 32 <= byte <= 126 else "." for byte in part)
+            hex_lines.append(f"{start:04X}  {hex_part:<47}  {ascii_part}")
+
+        self.details.setPlainText(
+            f"Chunk: {chunk.name}\n"
+            f"Header offset: 0x{chunk.offset:X}\n"
+            f"Payload offset: 0x{chunk.data_offset:X}\n"
+            f"Payload size: {chunk.size:,} bytes ({format_bytes(chunk.size)})\n\n"
+            f"First {len(preview)} payload byte(s):\n"
+            + ("\n".join(hex_lines) if hex_lines else "(empty chunk)")
+        )
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = PizzaModTool()
+    window.show()
+
+    if len(sys.argv) > 1:
+        candidate = Path(sys.argv[1]).expanduser()
+        if candidate.is_file():
+            window.load_file(candidate)
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
