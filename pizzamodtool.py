@@ -28,7 +28,7 @@ from PySide6.QtGui import (
 )
 from gm_asset_pipeline import (parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared, inspect_compiled_payload)
 
-from PySide6.QtWidgets (
+from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QGraphicsItem, QGraphicsRectItem,
     QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
