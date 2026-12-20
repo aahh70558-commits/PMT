@@ -1,2 +1,16 @@
 # PMT
 A lightweight tool for inspecting, exploring, and modifying Pizza Tower game files, with user-friendly interfaces and advanced raw byte inspection capabilities.
+
+
+## Asset pipeline work
+
+PMT now has a shared `gm_asset_pipeline.py` module for bounded asset inspection:
+
+- FMOD `.bank` inspection uses a memory map rather than reading the entire bank into a second in-memory copy.
+- The `TPAG` pointer list is parsed into atlas rectangle metadata (source rectangle, target size, bounding size, and texture-page ID), with bounds checks and warnings.
+- Compiled GML payloads have a reusable byte/word inspection formatter. This is **not** presented as reconstructed GML source.
+- Nearby bank discovery is limited to the folder containing the selected `.win` file and its direct `sound/` child.
+
+### Current limitations
+
+This is the foundation of the integrated pipeline, not the finished renderer. Decoding GameMaker `TXTR` blobs (including version-dependent QOI/BZip2-QOI and external texture groups), parsing every `SPRT` variant, resolving object sprite references, GMS 2.3+ room layers, and VM-version-aware GML decompilation still require additional format-specific work and test files. PMT should report unsupported variants rather than silently treating guessed offsets as valid resources.
