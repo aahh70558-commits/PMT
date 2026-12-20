@@ -95,6 +95,7 @@ class ScanResult:
     rooms: list[RoomInfo] = field(default_factory=list)
     code_entries: list[str] = field(default_factory=list)
     sound_entries: list[str] = field(default_factory=list)
+    code_details: dict[str, dict] = field(default_factory=dict)
     textures: list[TextureEntry] = field(default_factory=list)
 
 
@@ -1312,15 +1313,15 @@ class PizzaModTool(QMainWindow):
                 for offset in range(0, len(raw), 4):
                     word = raw[offset:offset + 4]
                     hex_bytes = " ".join(f"{value:02X}" for value in word)
-                    number = int.from_bytes(word.ljust(4, b"\\x00"), "little")
+                    number = int.from_bytes(word.ljust(4, b"\x00"), "little")
                     lines.append(f"{offset:08X}  {hex_bytes:<11}  {number:08X}")
-                self.gml_editor.setPlainText("\\n".join(lines))
+                self.gml_editor.setPlainText("\n".join(lines))
             else:
                 self.gml_editor.setPlainText(
-                    f"// {name}\\n"
-                    "// No safely resolved bytecode payload was found.\\n"
-                    f"// Parser status: {detail.get('status', 'CODE metadata unavailable')}\\n"
-                    "// A CODE entry name is not the script source.\\n"
+                    f"// {name}\n"
+                    "// No safely resolved bytecode payload was found.\n"
+                    f"// Parser status: {detail.get('status', 'CODE metadata unavailable')}\n"
+                    "// A CODE entry name is not the script source.\n"
                 )
 
     def on_gml_text_changed(self):
