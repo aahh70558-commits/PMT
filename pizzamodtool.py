@@ -430,7 +430,10 @@ class RoomCanvasView(QGraphicsView):
         if event.button() == Qt.MouseButton.LeftButton and self.on_canvas_click:
             point = event.position().toPoint()
             hit = self.itemAt(point)
-            if not isinstance(hit, DraggableObjectItem):
+            parent = hit
+            while parent is not None and not isinstance(parent, DraggableObjectItem):
+                parent = parent.parentItem()
+            if parent is None:
                 self.on_canvas_click(self.mapToScene(point))
         super().mousePressEvent(event)
 
