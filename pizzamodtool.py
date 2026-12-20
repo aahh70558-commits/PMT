@@ -315,7 +315,13 @@ def scan_data_win(path: Path) -> ScanResult:
 
                 c = Chunk(name, offset, payload_offset, size)
                 chunks.append(c)
-                chunk_map[name] = c
+                if name in chunk_map:
+                    warnings.append(
+                        f"Duplicate top-level chunk {name!r} at 0x{offset:X}; "
+                        "the first occurrence is used for structured parsing."
+                    )
+                else:
+                    chunk_map[name] = c
                 offset = end_offset
 
             if form_size and form_size + 8 != file_size:
@@ -327,7 +333,17 @@ def scan_data_win(path: Path) -> ScanResult:
             objects = parse_pointer_list_names(mm, chunk_map["OBJT"]) if "OBJT" in chunk_map else []
             code_entries = parse_pointer_list_names(mm, chunk_map["CODE"]) if "CODE" in chunk_map else []
             rooms = parse_rooms(mm, chunk_map["ROOM"], objects) if "ROOM" in chunk_map else []
-            textures = parse_textures(mm, chunk_map["TXTR"]) if "TXTR" in chunk_map else []
+            # Search the whole file, not only TXTR. Some builds contain standalone PNGs
+            # elsewhere; many native TXTR pages still need TPAG/TXTR decoding.
+            textures = parse_textures(mm)
+            if not textures:
+                if "TXTR" in chunk_map:
+                    warnings.append(
+                        "No standalone PNG images were found. GameMaker often stores TXTR "
+                        "pages as raw/compressed GPU data; these need TPAG/TXTR decoding."
+                    )
+                else:
+                    warnings.append("No TXTR chunk or standalone embedded PNG images were found.")
 
             return ScanResult(
                 path=path,
@@ -607,6 +623,10 @@ class PizzaModTool(QMainWindow):
         self.export_tex_btn = QPushButton("Export Selected Texture as PNG")
         self.export_tex_btn.clicked.connect(self.export_selected_texture)
         left_layout.addWidget(self.export_tex_btn)
+
+        self.export_all_tex_btn = QPushButton("Export All Found PNGs…")
+        self.export_all_tex_btn.clicked.connect(self.export_all_textures)
+        left_layout.addWidget(self.export_all_tex_btn)
 
         left_layout.addWidget(QLabel("<b>Sprites in data.win (SPRT)</b>"))
         self.sprite_search = QLineEdit()
@@ -958,6 +978,50 @@ class PizzaModTool(QMainWindow):
             f"<b>Embedded PNG #{tex.index}</b> — {pixmap.width()}×{pixmap.height()}px "
             f"({format_bytes(tex.size)}) at offset 0x{tex.file_offset:X}"
         )
+
+    def export_all_textures(self):
+        """Export all validated standalone PNG images found in the data file."""
+        if not self.result or not self.result.textures:
+            QMessageBox.information(
+                self, "No PNGs Found",
+                "No standalone PNG images were detected. Native GameMaker texture "
+                "pages may need TPAG/TXTR decoding first."
+            )
+            return
+
+        out_dir = QFileDialog.getExistingDirectory(
+            self, "Choose Folder for Exported PNGs", str(self.result.path.parent)
+        )
+        if not out_dir:
+            return
+
+        folder = Path(out_dir)
+        exported = 0
+        errors = []
+        try:
+            with self.result.path.open("rb") as source:
+                for tex in self.result.textures:
+                    try:
+                        source.seek(tex.file_offset)
+                        data = source.read(tex.size)
+                        if len(data) != tex.size or not data.startswith(PNG_MAGIC):
+                            raise OSError("PNG data was incomplete or invalid")
+                        target = folder / (
+                            f"embedded_png_{tex.index:04d}_{tex.width}x{tex.height}.png"
+                        )
+                        target.write_bytes(data)
+                        exported += 1
+                    except OSError as exc:
+                        errors.append(f"Image #{tex.index}: {exc}")
+        except OSError as exc:
+            QMessageBox.critical(self, "Export Failed", str(exc))
+            return
+
+        message = f"Exported {exported} PNG image(s) to:\n{folder}"
+        if errors:
+            message += "\n\nErrors:\n" + "\n".join(errors[:10])
+        QMessageBox.information(self, "PNG Export Complete", message)
+        self.statusBar().showMessage(f"Exported {exported} embedded PNG(s).")
 
     def export_selected_texture(self):
         row = self.texture_list.currentRow()
