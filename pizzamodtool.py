@@ -25,7 +25,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QRectF, QPointF
 from PySide6.QtGui import (
-    QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap,
+    QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap, QBrush,
     QSyntaxHighlighter, QTextCharFormat
 )
 from gm_asset_pipeline import (
@@ -546,14 +546,20 @@ class RoomCanvasView(QGraphicsView):
 
 
 class DraggableObjectItem(QGraphicsRectItem):
-    def __init__(self, instance: RoomInstance, grid_size: int = 32, on_select=None, on_context_menu=None):
+    def __init__(self, instance: RoomInstance, grid_size: int = 32, on_select=None, on_context_menu=None, sprite_pixmap=None, origin_x=0, origin_y=0):
         super().__init__(0, 0, 32, 32)
         self.instance = instance
         self.grid_size = grid_size
         self.on_select = on_select
         self.on_context_menu = on_context_menu
+        self.origin_x = origin_x
+        self.origin_y = origin_y
 
-        self.setPos(instance.x, instance.y)
+        if sprite_pixmap is not None and not sprite_pixmap.isNull():
+            self.setRect(0, 0, sprite_pixmap.width(), sprite_pixmap.height())
+            self.setBrush(QBrush(sprite_pixmap))
+            self.setPen(QPen(Qt.PenStyle.NoPen))
+        self.setPos(instance.x - self.origin_x, instance.y - self.origin_y)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
@@ -602,8 +608,8 @@ class DraggableObjectItem(QGraphicsRectItem):
                 x = round(new_pos.x() / self.grid_size) * self.grid_size
                 y = round(new_pos.y() / self.grid_size) * self.grid_size
                 new_pos = QPointF(x, y)
-            self.instance.x = int(new_pos.x())
-            self.instance.y = int(new_pos.y())
+            self.instance.x = int(new_pos.x()) + self.origin_x
+            self.instance.y = int(new_pos.y()) + self.origin_y
             if self.on_select:
                 self.on_select(self.instance)
             return new_pos
@@ -634,6 +640,8 @@ class PizzaModTool(QMainWindow):
             )
         }
         self.current_room: RoomInfo | None = None
+        self.sprite_pixmaps: dict[str, QPixmap] = {}
+        self.sprite_origins: dict[str, tuple[int, int]] = {}
         self._next_instance_id = 100000
 
         self._build_ui()
@@ -791,6 +799,7 @@ class PizzaModTool(QMainWindow):
         left_layout.addWidget(self.sprite_search)
 
         self.sprite_list = QListWidget()
+        self.sprite_list.currentRowChanged.connect(self.on_sprite_selected)
         left_layout.addWidget(self.sprite_list, 1)
 
         layout.addWidget(left)
@@ -798,7 +807,7 @@ class PizzaModTool(QMainWindow):
         right = QWidget()
         right_layout = QVBoxLayout(right)
         self.texture_meta_label = QLabel(
-            "Select an embedded PNG image to preview it. Images are searched across the entire data.win, not just TXTR."
+            "Select a decoded TXTR page or a sprite to preview its real image."
         )
         right_layout.addWidget(self.texture_meta_label)
 
@@ -1036,7 +1045,7 @@ class PizzaModTool(QMainWindow):
         self.path_label.setText(
             f"{path} ({format_bytes(result.file_size)} | "
             f"{len(result.rooms)} Rooms, {len(result.sprites)} Sprites, "
-            f"{len(result.textures)} PNG Images, {len(result.texture_page_items)} Atlas Entries, {len(result.code_entries)} Scripts)"
+            f"{len(result.texture_pages)} TXTR Pages, {len(result.texture_page_items)} Atlas Entries, {len(result.code_entries)} Scripts)"
         )
 
         # Populate Chunks table
@@ -1066,18 +1075,24 @@ class PizzaModTool(QMainWindow):
         # Populate Rooms, Objects, Sprites, Textures, Scripts
         self.filter_rooms()
         self.filter_objects()
+        self._build_sprite_preview_pixmaps()
         self.filter_sprites()
         self.filter_scripts()
 
         self.texture_list.clear()
-        for tex in result.textures:
-            self.texture_list.addItem(
-                f"Image #{tex.index} ({tex.width}x{tex.height} — {format_bytes(tex.size)})"
-            )
+        if result.texture_pages:
+            for page in result.texture_pages:
+                suffix = f" — {page.warning}" if page.warning else ""
+                self.texture_list.addItem(
+                    f"TXTR Page #{page.index} ({page.width}x{page.height}, {page.format}){suffix}"
+                )
+        else:
+            for tex in result.textures:
+                self.texture_list.addItem(f"Embedded PNG #{tex.index} ({tex.width}x{tex.height})")
 
         if result.rooms:
             self.room_list.setCurrentRow(0)
-        if result.textures:
+        if self.texture_list.count():
             self.texture_list.setCurrentRow(0)
         if result.chunks:
             self.table.selectRow(0)
@@ -1141,9 +1156,15 @@ class PizzaModTool(QMainWindow):
             for y in range(0, room.height + 1, grid):
                 self.room_scene.addLine(0, y, room.width, y, grid_pen)
 
-        # Draw instances
+        # Draw real sprite frames where object-to-sprite links and TXTR pages decoded.
         for inst in room.instances:
-            box = DraggableObjectItem(inst, grid_size=grid, on_select=self.on_instance_selected, on_context_menu=self.on_instance_context_menu)
+            sprite = self.sprite_pixmaps.get(inst.sprite_name)
+            origin = self.sprite_origins.get(inst.sprite_name, (0, 0))
+            box = DraggableObjectItem(
+                inst, grid_size=grid, on_select=self.on_instance_selected,
+                on_context_menu=self.on_instance_context_menu,
+                sprite_pixmap=sprite, origin_x=origin[0], origin_y=origin[1]
+            )
             self.room_scene.addItem(box)
 
         self.room_scene.setSceneRect(-64, -64, room.width + 128, room.height + 128)
@@ -1324,7 +1345,8 @@ class PizzaModTool(QMainWindow):
         if not self.result:
             return
         query = self.sprite_search.text().strip().lower()
-        for name in self.result.sprites:
+        for sprite in self.result.sprite_resources:
+            name = sprite.name
             if not query or query in name.lower():
                 self.sprite_list.addItem(name)
 
@@ -1455,7 +1477,10 @@ class PizzaModTool(QMainWindow):
                     "// Actual compiled payload, not reconstructed GML source.\n"
                     "// Word view is diagnostic only; opcode decoding needs the exact VM version.\n\n"
                 )
-                self.gml_editor.setPlainText(header + inspect_compiled_payload(raw))
+                vm_version = detail.get("bytecode_version", 0)
+                decoded = disassemble_gml_bytecode(raw, vm_version)
+                header += f"// Detected format: {detail.get('game_version', 'unknown')}\n\n"
+                self.gml_editor.setPlainText(header + decoded)
             else:
                 self.gml_editor.setPlainText(
                     f"// {name}\n"
