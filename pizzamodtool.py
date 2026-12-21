@@ -32,7 +32,8 @@ from PySide6.QtGui import (
 from gm_asset_pipeline import (
     parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared, inspect_compiled_payload,
     detect_game_maker_version, parse_sprite_resources, parse_texture_pages, find_bank_files,
-    parse_object_resources, parse_room_layers, disassemble_gml_bytecode, decode_texture_blob
+    parse_object_resources, parse_room_layers, disassemble_gml_bytecode, decode_texture_blob,
+    write_room_instance_positions
 )
 
 from PySide6.QtWidgets import (
@@ -73,6 +74,7 @@ class RoomInstance:
     image_index: int = 0
     rotation: float = 0.0
     nonexistent: bool = False
+    source_offset: int | None = None
 
 
 @dataclass
@@ -115,6 +117,7 @@ class ScanResult:
     sprite_resources: list = field(default_factory=list)
     object_resources: list = field(default_factory=list)
     texture_pages: list = field(default_factory=list)
+    original_instance_offsets: set[int] = field(default_factory=set)
 
 
 class DataWinError(Exception):
@@ -435,7 +438,8 @@ def scan_data_win(path: Path) -> ScanResult:
                             scale_x=item.get("scale_x", 1.0), scale_y=item.get("scale_y", 1.0),
                             sprite_name=item.get("sprite_name", ""),
                             image_index=item.get("image_index", 0), rotation=item.get("rotation", 0.0),
-                            nonexistent=item.get("nonexistent", False)
+                            nonexistent=item.get("nonexistent", False),
+                            source_offset=item.get("data_offset")
                         ) for item in room.instances
                     ],
                     layers=[layer.name for layer in room.layers]
@@ -479,6 +483,10 @@ def scan_data_win(path: Path) -> ScanResult:
                 sprite_resources=sprite_resources,
                 object_resources=object_resources,
                 texture_pages=texture_pages,
+                original_instance_offsets={
+                    inst.source_offset for room in rooms for inst in room.instances
+                    if inst.source_offset is not None
+                },
             )
     except OSError as exc:
         raise DataWinError(f"Could not read file: {exc}") from exc
@@ -1198,6 +1206,11 @@ class PizzaModTool(QMainWindow):
         open_action.triggered.connect(self.open_dialog)
         file_menu.addAction(open_action)
 
+        save_action = QAction("&Save Edited data.win As…", self)
+        save_action.setShortcut("Ctrl+Shift+S")
+        save_action.triggered.connect(self.save_edited_data_win)
+        file_menu.addAction(save_action)
+
         exit_action = QAction("E&xit", self)
         exit_action.setShortcut("Ctrl+Q")
         exit_action.triggered.connect(self.close)
@@ -1286,6 +1299,50 @@ class PizzaModTool(QMainWindow):
             self.table.selectRow(0)
 
         self.statusBar().showMessage(f"Loaded {path.name} successfully.")
+
+    def save_edited_data_win(self):
+        if not self.result:
+            QMessageBox.information(self, "No data.win", "Open a data.win file first.")
+            return
+        if not self.result.original_instance_offsets:
+            QMessageBox.information(
+                self, "No supported room instances",
+                "This file has no room instances with verified writable record offsets."
+            )
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Save Edited data.win", f"{self.result.path.stem}_edited.win",
+            "GameMaker data files (*.win);;All files (*)"
+        )
+        if not filename:
+            return
+        destination = Path(filename).expanduser()
+        instances = []
+        for room in self.result.rooms:
+            for instance in room.instances:
+                if instance.source_offset is None:
+                    continue
+                instances.append((instance.source_offset, instance.x, instance.y))
+        try:
+            count = write_room_instance_positions(
+                self.result.path, destination, instances,
+                self.result.original_instance_offsets
+            )
+            self.xdelta_target.setText(str(destination))
+            self.xdelta_info.setText(
+                f"Saved {destination.name}: updated X/Y for {count} existing room instances. "
+                "The file is selected as the modified target for XDelta export."
+            )
+            self.statusBar().showMessage(
+                f"Saved {destination.name} with {count} room-instance position(s)."
+            )
+            QMessageBox.information(
+                self, "data.win saved",
+                f"Saved {destination}\n\nUpdated {count} existing room-instance position(s). "
+                "You can now use this file as the modified input in the XDelta tab."
+            )
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Could not save data.win", str(exc))
 
     # -----------------------------------------------------------------------
     # Room Editor Actions
