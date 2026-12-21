@@ -5,7 +5,8 @@ import unittest
 from gm_asset_pipeline import (
     parse_tpag_items, decode_gm_qoi, disassemble_gml_bytecode, detect_game_maker_version,
     parse_sprite_resources, parse_texture_pages, parse_object_resources, parse_room_layers,
-    TexturePageItem, SpriteResource, ObjectResource, GameMakerVersion, decode_texture_blob
+    TexturePageItem, SpriteResource, ObjectResource, GameMakerVersion, decode_texture_blob,
+    find_bank_files
 )
 
 
@@ -22,6 +23,34 @@ def make_tpag(records):
         struct.pack_into("<11H", payload, ptr - payload_offset, *fields)
     data = bytearray(payload_offset) + payload
     return bytes(data), payload_offset, len(payload)
+
+
+class BankDiscoveryTests(unittest.TestCase):
+    def test_finds_banks_in_nested_sound_folders_and_deduplicates(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game_file = root / "data.win"
+            game_file.write_bytes(b"FORM")
+            (root / "audio").mkdir()
+            (root / "audio" / "music.bank").write_bytes(b"bank")
+            (root / "sound" / "nested").mkdir(parents=True)
+            (root / "sound" / "nested" / "events.bank").write_bytes(b"bank")
+            found = find_bank_files(game_file)
+            self.assertEqual({p.name for p in found}, {"music.bank", "events.bank"})
+
+    def test_does_not_descend_past_depth_limit(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game_file = root / "data.win"
+            game_file.write_bytes(b"FORM")
+            deep = root / "a" / "b" / "c" / "d" / "e" / "f" / "g"
+            deep.mkdir(parents=True)
+            (deep / "too_deep.bank").write_bytes(b"bank")
+            self.assertEqual(find_bank_files(game_file, max_depth=3), [])
 
 
 class TpagParserTests(unittest.TestCase):
