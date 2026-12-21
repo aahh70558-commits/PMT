@@ -7,6 +7,7 @@ cannot be established instead of guessing offsets and producing corrupt previews
 from __future__ import annotations
 
 import mmap
+import os
 import re
 import struct
 from dataclasses import dataclass, field
@@ -184,20 +185,46 @@ def inspect_compiled_payload(payload: bytes, words_per_line: int = 4) -> str:
     return "\n".join(lines)
 
 
-def find_bank_files(game_file: Path) -> list[Path]:
-    """Find nearby FMOD banks without recursively crawling the whole game tree."""
-    roots = [game_file.parent, game_file.parent / "sound"]
+def find_bank_files(game_file: Path, max_depth: int = 6, max_files: int = 20_000) -> list[Path]:
+    """Find .bank files beside data.win and in nearby subfolders, with traversal limits.
+
+    The scan starts at data.win's parent, follows nested asset/sound directories,
+    skips common cache/VCS folders, and avoids following symlinked directories.
+    """
+    root = game_file.parent
+    if not root.is_dir():
+        return []
     found: dict[str, Path] = {}
-    for root in roots:
-        if not root.is_dir():
-            continue
+    skipped = {".git", ".hg", ".svn", "__pycache__", ".cache", "node_modules"}
+    visited_files = 0
+    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        current_path = Path(current)
         try:
-            for path in root.iterdir():
-                if path.is_file() and path.suffix.lower() == ".bank":
-                    found[str(path.resolve())] = path
-        except OSError:
+            depth = len(current_path.relative_to(root).parts)
+        except ValueError:
+            dirs[:] = []
             continue
-    return sorted(found.values(), key=lambda p: p.name.casefold())
+        if depth >= max_depth:
+            dirs[:] = []
+        else:
+            dirs[:] = sorted(
+                (name for name in dirs if name.casefold() not in skipped
+                 and not (current_path / name).is_symlink()),
+                key=str.casefold
+            )
+        for filename in files:
+            visited_files += 1
+            if visited_files > max_files:
+                return sorted(found.values(), key=lambda p: str(p).casefold())
+            if Path(filename).suffix.lower() != ".bank":
+                continue
+            candidate = current_path / filename
+            try:
+                if candidate.is_file():
+                    found[str(candidate.resolve())] = candidate
+            except OSError:
+                continue
+    return sorted(found.values(), key=lambda p: str(p).casefold())
 
 # ---------------------------------------------------------------------------
 # Version-aware GameMaker resource readers
