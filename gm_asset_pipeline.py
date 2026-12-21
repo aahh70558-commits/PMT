@@ -501,13 +501,29 @@ def decode_texture_blob(blob, gm2022_5=True):
         if len(blob) < 12:
             raise ValueError("Truncated BZip2+QOI header")
         w, h = struct.unpack_from("<HH", blob, 4)
-        # 2022.5+ stores the expected decompressed QOI size in the 12-byte header.
-        expected_size = _safe_u32(blob, 8) if gm2022_5 else 0
-        payload = bz2.decompress(blob[12:] if gm2022_5 else blob[8:])
-        if expected_size and len(payload) != expected_size:
-            raise ValueError("BZip2+QOI decompressed length does not match its header")
         if w <= 0 or h <= 0 or w * h > 64_000_000:
             raise ValueError(f"Unsafe BZip2+QOI dimensions {w}x{h}")
+        # 2022.5+ stores the expected decompressed QOI size in the 12-byte header.
+        expected_size = _safe_u32(blob, 8) if gm2022_5 else 0
+        max_output = expected_size or (12 + (w * h * 5))
+        if max_output < 12 or max_output > 12 + (w * h * 5):
+            raise ValueError("Unsafe BZip2+QOI decompressed-size field")
+        decompressor = bz2.BZ2Decompressor()
+        compressed = blob[12:] if gm2022_5 else blob[8:]
+        payload = decompressor.decompress(compressed, max_length=max_output + 1)
+        if len(payload) > max_output:
+            raise ValueError("BZip2+QOI payload exceeds its dimension-based size limit")
+        while not decompressor.eof and not decompressor.needs_input:
+            extra = decompressor.decompress(b"", max_length=max_output + 1 - len(payload))
+            payload += extra
+            if len(payload) > max_output:
+                raise ValueError("BZip2+QOI payload exceeds its dimension-based size limit")
+            if not extra and not decompressor.eof:
+                break
+        if not decompressor.eof:
+            raise ValueError("BZip2+QOI stream is truncated or exceeds its output limit")
+        if expected_size and len(payload) != expected_size:
+            raise ValueError("BZip2+QOI decompressed length does not match its header")
         if payload[:4] != b"fioq":
             raise ValueError("BZip2 payload is not GameMaker QOI")
         qw, qh, bgra = decode_gm_qoi(payload)
