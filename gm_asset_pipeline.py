@@ -381,7 +381,8 @@ def detect_game_maker_version(data, chunks):
                         magic23 = bytes(data[blob23:blob23 + 4]) if blob23 + 4 <= len(data) else b""
                         if 0 < block23 <= 256 * 1024 * 1024 and magic23 in (b"2zoq", b"fioq", bytes((137, 80, 78, 71)), b"DDS "):
                             result.gm2022_3 = True
-                            result.gm2022_5 = True
+                            if magic23 == b"2zoq":
+                                result.gm2022_5 = bytes(data[blob23 + 12:blob23 + 15]) == b"BZh"
         except (ValueError, struct.error):
             pass
     if result.gm2022_9:
