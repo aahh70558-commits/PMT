@@ -71,6 +71,13 @@ class GameMakerDecoderTests(unittest.TestCase):
         self.assertEqual((width, height), (2, 1))
         self.assertEqual(bgra, bytes((0, 0, 0, 255)) * 2)
 
+    def test_decodes_signed_two_bit_qoi_deltas(self):
+        # Signed 2-bit deltas: R=0, G=+1, B=-1 from opaque black.
+        qoi = b"fioq" + struct.pack("<HHI", 1, 1, 1) + bytes((0xA7,))
+        width, height, bgra = decode_gm_qoi(qoi)
+        self.assertEqual((width, height), (1, 1))
+        self.assertEqual(bgra, bytes((255, 1, 0, 255)))
+
     def test_decodes_bzip2_qoi_texture_blob(self):
         qoi = b"fioq" + struct.pack("<HHI", 1, 1, 5) + bytes((0xFF, 0x12, 0x34, 0x56, 0x78))
         blob = b"2zoq" + struct.pack("<HHI", 1, 1, len(qoi)) + bz2.compress(qoi)
