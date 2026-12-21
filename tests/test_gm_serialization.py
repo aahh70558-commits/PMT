@@ -65,14 +65,13 @@ def test_room_instance_pointer_and_layer_id_tables():
         layer_id_tables=[(20, 24, [7, 8])],
     )
     assert struct.unpack_from("<III", edit.payload, 0) == (2, 100, 200)
-    assert struct.unpack_from("<III", edit.payload, 20) == (2, 7, 8)
+    assert struct.unpack_from("<III", edit.payload, 24) == (2, 7, 8)
 
 
 def test_sprite_object_record_appends_and_updates_pointer():
     payload = bytes(16)
     edit = serialize_resource_record(
-        payload, pointer_offset=0, new_record_offset=0,
-        encoded_record=b"record"
+        payload, pointer_offset=0, encoded_record=b"record"
     )
     ptr = struct.unpack_from("<I", edit.payload, 0)[0]
     assert ptr == 16
