@@ -510,7 +510,7 @@ def decode_texture_blob(blob, gm2022_5=True):
 
 
 def parse_texture_pages(data, txtr_chunk, version):
-    """Read TXTR pointer records and decode each embedded page without loading all pages twice."""
+    """Parse TXTR metadata only; pixel decoding is deferred until a page is previewed/exported."""
     pages, warnings = [], []
     start, size = txtr_chunk
     if size < 4:
@@ -519,8 +519,8 @@ def parse_texture_pages(data, txtr_chunk, version):
         count = _safe_u32(data, start)
         if count > MAX_POINTERS or start + 4 + count * 4 > start + size:
             return pages, ["TXTR pointer table is invalid."]
-        for index in range(count):
-            entry = _safe_u32(data, start + 4 + index * 4)
+        entries = [_safe_u32(data, start + 4 + i * 4) for i in range(count)]
+        for index, entry in enumerate(entries):
             try:
                 if version.gm2022_9:
                     if entry + 28 > len(data): raise ValueError("texture record is truncated")
@@ -530,7 +530,7 @@ def parse_texture_pages(data, txtr_chunk, version):
                     blob_ptr = _safe_u32(data, entry + 24)
                 elif version.gm2022_3:
                     if entry + 16 > len(data): raise ValueError("texture record is truncated")
-                    block_size = 0
+                    block_size = _safe_u32(data, entry + 8)
                     width = height = 0
                     blob_ptr = _safe_u32(data, entry + 12)
                 else:
@@ -539,29 +539,44 @@ def parse_texture_pages(data, txtr_chunk, version):
                     width = height = 0
                     blob_ptr = _safe_u32(data, entry + 8)
                 if not blob_ptr:
-                    pages.append(TexturePage(index, width, height, "external", 0, block_size, warning="External texture page; not embedded in TXTR."))
+                    pages.append(TexturePage(index, width, height, "external", 0, block_size,
+                                             warning="External texture page; not embedded in TXTR."))
                     continue
                 if blob_ptr >= len(data):
                     raise ValueError("texture blob pointer is outside the file")
                 if not block_size:
-                    # Old formats have no serialized blob length; use the next aligned blob pointer.
-                    next_ptrs = []
-                    for j in range(count):
-                        other = _safe_u32(data, start + 4 + j * 4)
-                        if other == entry: continue
-                        candidate = _safe_u32(data, other + (24 if version.gm2022_9 else 12 if version.gm2022_3 else 8))
+                    candidates = []
+                    for other in entries:
+                        field = 24 if version.gm2022_9 else 12 if version.gm2022_3 else 8
+                        if other + field + 4 > len(data):
+                            continue
+                        candidate = _safe_u32(data, other + field)
                         if candidate > blob_ptr and candidate < len(data):
-                            next_ptrs.append(candidate)
-                    bound = min(next_ptrs) if next_ptrs else len(data)
+                            candidates.append(candidate)
+                    bound = min(candidates) if candidates else len(data)
                     block_size = bound - blob_ptr
                 if block_size <= 0 or blob_ptr + block_size > len(data):
                     raise ValueError("texture block bounds are invalid")
-                blob = bytes(data[blob_ptr:blob_ptr + block_size])
-                fmt, decoded_w, decoded_h, bgra, png = decode_texture_blob(blob, version.gm2022_5)
-                pages.append(TexturePage(index, decoded_w or width, decoded_h or height, fmt, blob_ptr, block_size, bgra, "" if bgra is not None or png else "DDS page is identified but requires a DDS decoder."))
-                if png is not None:
-                    # Preserve PNG bytes in a sidecar-like dynamic attribute for UI use.
-                    pages[-1].png = png
+                magic = bytes(data[blob_ptr:blob_ptr + 4])
+                blob = bytes(data[blob_ptr:blob_ptr + min(block_size, 32)])
+                fmt = "unsupported"
+                if magic == b"2zoq":
+                    fmt = "BZ2+QOI"
+                    if len(blob) >= 8:
+                        width, height = struct.unpack_from("<HH", blob, 4)
+                elif magic == b"fioq":
+                    fmt = "QOI"
+                    if len(blob) >= 8:
+                        width, height = struct.unpack_from("<HH", blob, 4)
+                elif magic == bytes((137, 80, 78, 71)):
+                    fmt = "PNG"
+                    if blob_ptr + 24 <= len(data):
+                        width, height = struct.unpack_from(">II", data, blob_ptr + 16)
+                elif magic == b"DDS ":
+                    fmt = "DDS"
+                    if blob_ptr + 20 <= len(data):
+                        height, width = struct.unpack_from("<II", data, blob_ptr + 12)
+                pages.append(TexturePage(index, width, height, fmt, blob_ptr, block_size))
             except Exception as exc:
                 warnings.append(f"TXTR page {index}: {exc}")
                 pages.append(TexturePage(index, 0, 0, "unsupported", 0, 0, warning=str(exc)))
