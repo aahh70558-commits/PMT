@@ -37,6 +37,8 @@ class TexturePageItem:
     source_y: int
     source_width: int
     source_height: int
+    target_x: int
+    target_y: int
     target_width: int
     target_height: int
     bounding_width: int
@@ -127,31 +129,34 @@ def inspect_fmod_bank(path: Path, max_strings: int = MAX_BANK_STRINGS) -> BankRe
 
 
 def parse_tpag_items(data: bytes | mmap.mmap, chunk_offset: int, chunk_size: int) -> tuple[list[TexturePageItem], list[str]]:
-    """Parse TPAG's pointer list and fixed-size texture-page-item records.
+    """Parse GameMaker TPAG's pointer table and 22-byte texture-page records.
 
-    UndertaleModTool's current model serializes each item as eight uint16 fields
-    followed by a signed 16-bit texture-page resource ID (18 bytes total).
-    All pointers and records are bounds-checked. This extracts atlas rectangles;
-    it does not decode TXTR image blobs or resolve external texture groups.
+    Each record contains eleven uint16 values:
+    source x/y/width/height, target x/y/width/height, bounding width/height,
+    and texture-page ID. Pointers in the file are absolute offsets.
     """
     warnings: list[str] = []
     items: list[TexturePageItem] = []
     if chunk_size < 4 or chunk_offset < 0 or chunk_offset + chunk_size > len(data):
         return items, ["TPAG chunk bounds are invalid."]
-    count = _u32(data, chunk_offset)
-    if count > MAX_POINTERS or 4 + count * 4 > chunk_size:
+    payload_start = chunk_offset + 8
+    payload_end = chunk_offset + 8 + chunk_size
+    if payload_end > len(data) or payload_start + 4 > payload_end:
+        return items, ["TPAG payload bounds are invalid."]
+    count = _u32(data, payload_start)
+    table_end = payload_start + 4 + count * 4
+    if count > MAX_POINTERS or table_end > payload_end:
         return items, [f"TPAG pointer count {count} is inconsistent with chunk size."]
     for index in range(count):
-        ptr = _u32(data, chunk_offset + 4 + index * 4)
-        if ptr == 0 or ptr + 18 > len(data):
-            warnings.append(f"TPAG item {index}: pointer is outside the file.")
+        ptr = _u32(data, payload_start + 4 + index * 4)
+        if ptr < table_end or ptr + 22 > payload_end:
+            warnings.append(f"TPAG item {index}: pointer is outside the record area.")
             continue
-        fields = struct.unpack_from("<8Hh", data, ptr)
-        sx, sy, sw, sh, tw, th, bw, bh, page_id = fields
+        sx, sy, sw, sh, tx, ty, tw, th, bw, bh, page_id = struct.unpack_from("<11H", data, ptr)
         if sw == 0 or sh == 0 or bw == 0 or bh == 0:
             warnings.append(f"TPAG item {index}: zero-sized atlas rectangle; skipped.")
             continue
-        items.append(TexturePageItem(index, sx, sy, sw, sh, tw, th, bw, bh, page_id))
+        items.append(TexturePageItem(index, sx, sy, sw, sh, tx, ty, tw, th, bw, bh, page_id))
     return items, warnings
 
 
