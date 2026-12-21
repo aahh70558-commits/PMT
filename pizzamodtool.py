@@ -1485,7 +1485,7 @@ class PizzaModTool(QMainWindow):
                 self.on_texture_selected(selected_row)
             if self._selected_sprite_index is not None:
                 self._render_selected_sprite_preview()
-        if (self.current_room and not self._room_render_queue and
+        if (not error and self.current_room and not self._room_render_queue and
                 not self._room_batch_scheduled and not self._texture_jobs):
             self.refresh_room_canvas()
 
@@ -1501,7 +1501,9 @@ class PizzaModTool(QMainWindow):
         frame = sprite.frames[0]
         page_image = self._get_texture_page_image(frame.texture_page_id)
         if page_image is None:
-            self._request_texture_page_image(frame.texture_page_id)
+            page = self.result.texture_pages[frame.texture_page_id]
+            if not page.warning:
+                self._request_texture_page_image(frame.texture_page_id)
             return None
         bw, bh = max(1, frame.bounding_width), max(1, frame.bounding_height)
         canvas = QImage(bw, bh, QImage.Format.Format_ARGB32)
