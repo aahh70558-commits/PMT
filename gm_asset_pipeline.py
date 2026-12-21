@@ -602,8 +602,8 @@ def parse_sprite_resources(data, sprt_chunk, tpag_items):
                 width, height = struct.unpack_from("<II", data, ptr + 4)
                 origin_x, origin_y = struct.unpack_from("<ii", data, ptr + 48)
                 marker = _safe_i32(data, ptr + 56)
-                cursor = ptr + 60
                 special = marker == -1
+                cursor = ptr + (60 if special else 56)
                 sprite_version = 0
                 sprite_type = 0
                 if special:
