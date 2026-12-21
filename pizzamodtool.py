@@ -28,7 +28,11 @@ from PySide6.QtGui import (
     QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap,
     QSyntaxHighlighter, QTextCharFormat
 )
-from gm_asset_pipeline import (parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared, inspect_compiled_payload)
+from gm_asset_pipeline import (
+    parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared, inspect_compiled_payload,
+    detect_game_maker_version, parse_sprite_resources, parse_texture_pages,
+    parse_object_resources, parse_room_layers, disassemble_gml_bytecode
+)
 
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QGraphicsItem, QGraphicsRectItem,
@@ -65,6 +69,8 @@ class RoomInstance:
     scale_x: float = 1.0
     scale_y: float = 1.0
     sprite_name: str = ""
+    image_index: int = 0
+    rotation: float = 0.0
 
 
 @dataclass
@@ -75,6 +81,7 @@ class RoomInfo:
     width: int = 960
     height: int = 540
     instances: list[RoomInstance] = field(default_factory=list)
+    layers: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -102,6 +109,10 @@ class ScanResult:
     code_details: dict[str, dict] = field(default_factory=dict)
     textures: list[TextureEntry] = field(default_factory=list)
     texture_page_items: list = field(default_factory=list)
+    game_version: object | None = None
+    sprite_resources: list = field(default_factory=list)
+    object_resources: list = field(default_factory=list)
+    texture_pages: list = field(default_factory=list)
 
 
 class DataWinError(Exception):
@@ -378,28 +389,66 @@ def scan_data_win(path: Path) -> ScanResult:
                     f"FORM length field is {form_size:,}; file size is {file_size:,}."
                 )
 
-            sprites = parse_pointer_list_names(mm, chunk_map["SPRT"]) if "SPRT" in chunk_map else []
-            objects = parse_pointer_list_names(mm, chunk_map["OBJT"]) if "OBJT" in chunk_map else []
-            code_entries = parse_pointer_list_names(mm, chunk_map["CODE"]) if "CODE" in chunk_map else []
-            code_details = parse_code_details(mm, chunk_map["CODE"]) if "CODE" in chunk_map else {}
-            sound_entries = parse_pointer_list_names(mm, chunk_map["SOND"]) if "SOND" in chunk_map else []
-            rooms = parse_rooms(mm, chunk_map["ROOM"], objects) if "ROOM" in chunk_map else []
+            chunk_spans = {name: (item.data_offset, item.size) for name, item in chunk_map.items()}
+            game_version = detect_game_maker_version(mm, chunk_spans)
+
             texture_page_items = []
             if "TPAG" in chunk_map:
                 tpag = chunk_map["TPAG"]
                 texture_page_items, tpag_warnings = parse_tpag_items(mm, tpag.data_offset, tpag.size)
                 warnings.extend(tpag_warnings)
-            # Search the whole file, not only TXTR. Some builds contain standalone PNGs
-            # elsewhere; many native TXTR pages still need TPAG/TXTR decoding.
+
+            sprite_resources, sprite_warnings = (
+                parse_sprite_resources(mm, chunk_spans["SPRT"], texture_page_items)
+                if "SPRT" in chunk_spans else ([], [])
+            )
+            warnings.extend(sprite_warnings)
+            object_resources, object_warnings = (
+                parse_object_resources(mm, chunk_spans["OBJT"], sprite_resources)
+                if "OBJT" in chunk_spans else ([], [])
+            )
+            warnings.extend(object_warnings)
+
+            parsed_rooms, room_warnings = (
+                parse_room_layers(mm, chunk_spans["ROOM"], object_resources, game_version)
+                if "ROOM" in chunk_spans else ([], [])
+            )
+            warnings.extend(room_warnings)
+            rooms = [
+                RoomInfo(
+                    index=room.index, name=room.name, offset=room.offset,
+                    width=room.width, height=room.height,
+                    instances=[
+                        RoomInstance(
+                            inst_id=item["id"], object_index=item["object_index"],
+                            object_name=item["object_name"], x=item["x"], y=item["y"],
+                            scale_x=item.get("scale_x", 1.0), scale_y=item.get("scale_y", 1.0),
+                            sprite_name=item.get("sprite_name", ""),
+                            image_index=item.get("image_index", 0), rotation=item.get("rotation", 0.0)
+                        ) for item in room.instances
+                    ],
+                    layers=[layer.name for layer in room.layers]
+                ) for room in parsed_rooms
+            ]
+
+            sprites = [item.name for item in sprite_resources]
+            objects = [item.name for item in object_resources]
+            code_entries = parse_pointer_list_names(mm, chunk_map["CODE"]) if "CODE" in chunk_map else []
+            code_details = parse_code_details(mm, chunk_map["CODE"]) if "CODE" in chunk_map else {}
+            for detail in code_details.values():
+                detail["bytecode_version"] = game_version.bytecode
+                detail["game_version"] = game_version.label
+            sound_entries = parse_pointer_list_names(mm, chunk_map["SOND"]) if "SOND" in chunk_map else {}
+
+            texture_pages, texture_warnings = (
+                parse_texture_pages(mm, chunk_spans["TXTR"], game_version)
+                if "TXTR" in chunk_spans else ([], [])
+            )
+            warnings.extend(texture_warnings)
+            # Keep the old embedded-PNG scanner as a fallback for loose PNGs.
             textures = parse_textures(mm)
-            if not textures:
-                if "TXTR" in chunk_map:
-                    warnings.append(
-                        "No standalone PNG images were found. GameMaker often stores TXTR "
-                        "pages as raw/compressed GPU data; these need TPAG/TXTR decoding."
-                    )
-                else:
-                    warnings.append("No TXTR chunk or standalone embedded PNG images were found.")
+            if not texture_pages and not textures:
+                warnings.append("No decodable TXTR texture pages or standalone PNG images were found.")
 
             return ScanResult(
                 path=path,
@@ -415,6 +464,10 @@ def scan_data_win(path: Path) -> ScanResult:
                 code_details=code_details,
                 textures=textures,
                 texture_page_items=texture_page_items,
+                game_version=game_version,
+                sprite_resources=sprite_resources,
+                object_resources=object_resources,
+                texture_pages=texture_pages,
             )
     except OSError as exc:
         raise DataWinError(f"Could not read file: {exc}") from exc
