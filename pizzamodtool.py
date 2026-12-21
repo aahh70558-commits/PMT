@@ -226,8 +226,8 @@ def inspect_fmod_bank(path: Path, max_strings: int = 200) -> dict:
         return {"chunks": [], "strings": [], "valid": False, "error": str(exc)}
 
 
-def parse_code_details(mm: mmap.mmap, chunk: Chunk) -> dict[str, dict]:
-    """Resolve GMS2 bytecode 15+ CODE records to their compiled payloads when safe."""
+def parse_code_details(mm: mmap.mmap, chunk: Chunk, bytecode_version: int = 17) -> dict[str, dict]:
+    """Resolve CODE payloads using the inline legacy or relative-address 15+ layout."""
     details = {}
     if chunk.size < 4:
         return details
@@ -243,15 +243,22 @@ def parse_code_details(mm: mmap.mmap, chunk: Chunk) -> dict[str, dict]:
         length = struct.unpack_from("<I", mm, entry + 4)[0]
         if length > 64 * 1024 * 1024:
             continue
-        locals_count, args_count = struct.unpack_from("<HH", mm, entry + 8)
-        relative = struct.unpack_from("<i", mm, entry + 12)[0]
-        payload = entry + 12 + relative
-        valid = length == 0 or (0 <= payload and payload + length <= len(mm))
+        if bytecode_version <= 14:
+            payload = entry + 8
+            locals_count = args_count = 0
+            valid = payload + length <= len(mm)
+            status = "Legacy inline bytecode payload" if valid else "legacy bytecode extends past EOF"
+        else:
+            locals_count, args_count = struct.unpack_from("<HH", mm, entry + 8)
+            relative = struct.unpack_from("<i", mm, entry + 12)[0]
+            payload = entry + 12 + relative
+            valid = length == 0 or (0 <= payload and payload + length <= len(mm))
+            status = f"GameMaker bytecode {bytecode_version} payload" if valid else "bytecode pointer outside file"
         details[name] = {
             "length": length, "locals": locals_count, "arguments": args_count & 0x7FFF,
             "bytecode_offset": payload if valid else None,
             "bytecode": bytes(mm[payload:payload + length]) if valid and length else b"",
-            "status": "GMS2 bytecode 15+ layout candidate" if valid else "bytecode pointer outside file"
+            "status": status
         }
     return details
 
@@ -434,7 +441,7 @@ def scan_data_win(path: Path) -> ScanResult:
             sprites = [item.name for item in sprite_resources]
             objects = [item.name for item in object_resources]
             code_entries = parse_pointer_list_names(mm, chunk_map["CODE"]) if "CODE" in chunk_map else []
-            code_details = parse_code_details(mm, chunk_map["CODE"]) if "CODE" in chunk_map else {}
+            code_details = parse_code_details(mm, chunk_map["CODE"], game_version.bytecode) if "CODE" in chunk_map else {}
             for detail in code_details.values():
                 detail["bytecode_version"] = game_version.bytecode
                 detail["game_version"] = game_version.label
@@ -1588,7 +1595,7 @@ class PizzaModTool(QMainWindow):
                     f"// {detail.get('length', 0)} bytes | locals={detail.get('locals', 0)} | args={detail.get('arguments', 0)}\n"
                     f"// Offset: 0x{detail.get('bytecode_offset', 0):X}\n"
                     "// Actual compiled payload, not reconstructed GML source.\n"
-                    "// Word view is diagnostic only; opcode decoding needs the exact VM version.\n\n"
+                    "// VM instruction disassembly follows; this is not reconstructed source-level GML.\n\n"
                 )
                 vm_version = detail.get("bytecode_version", 0)
                 decoded = disassemble_gml_bytecode(raw, vm_version)
