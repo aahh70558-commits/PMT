@@ -12,9 +12,21 @@ PMT now has a shared `gm_asset_pipeline.py` module for bounded asset inspection:
 - Compiled GML payloads have a reusable byte/word inspection formatter. This is **not** presented as reconstructed GML source.
 - FMOD `.bank` discovery searches nested folders beside `data.win`, with depth and file-count limits.
 
+### Experimental binary serialization layer
+
+A new `gm_serialization.py` module provides layout-driven primitives for the four requested writeback areas:
+
+- **Room instances:** rebuild count/pointer tables and layer instance-ID arrays, including growth and shrinkage.
+- **Textures:** append an encoded texture blob and update its pointer and size fields.
+- **GML / CODE:** append compiler-produced bytecode and update its pointer and size fields.
+- **Sprites / objects:** append a serialized resource record and update its resource pointer.
+- **FORM assembly:** rebuild top-level chunk framing and container/chunk sizes.
+
+These are deliberately low-level building blocks, **not yet end-to-end Pizza Tower serializers**. They require verified version-specific offsets, record encoders, and relocation maps from the resource parser. Rebuilding a table or appending a blob can move later data; every affected pointer must be repaired before the resulting file is safe to load. The current UI does not yet call these experimental APIs, and they must not be used to write a real Pizza Tower `data.win` without a validated layout profile. Tests use synthetic payloads only.
+
 ### Current limitations
 
-This is the foundation of the integrated pipeline, not the finished renderer. Decoding GameMaker `TXTR` blobs (including version-dependent QOI/BZip2-QOI and external texture groups), parsing every `SPRT` variant, resolving object sprite references, GMS 2.3+ room layers, and VM-version-aware GML decompilation still require additional format-specific work and test files. PMT should report unsupported variants rather than silently treating guessed offsets as valid resources.
+The integrated pipeline is still being developed. Version-aware serializers must connect the experimental primitives to parsed `ROOM`, `TXTR`, `CODE`, `SPRT`, and `OBJT` structures and repair all affected pointers. VM-version-aware GML compilation/decompilation, special sprite variants, external texture groups, and broader room-layer support also need format-specific work and real game-file fixtures. PMT should report unsupported variants rather than silently treating guessed offsets as valid resources.
 
 ### XDelta patch export
 
@@ -36,10 +48,10 @@ automatically selected as the modified input for XDelta export.
 This is real binary writeback for the supported room-position operation, not a
 complete GameMaker serializer. Scale/rotation edits, adding/deleting instances,
 sprite/object resource reassignment, texture replacement, and GML source editing
-are not serialized yet. The CODE view is bytecode disassembly, not reconstructed
-GML source, so editing that text cannot be compiled back into CODE. Unsupported
-edits are deliberately rejected rather than silently producing a potentially
-corrupt game file.
+are not yet wired into the UI's save path. The CODE view is bytecode disassembly,
+not reconstructed GML source, so editing that text cannot be compiled back into
+CODE. Unsupported edits are deliberately rejected rather than silently producing
+a potentially corrupt game file.
 
 
 ## Resource parsing and previews
@@ -70,13 +82,13 @@ frame and apply parsed instance position, scale, and rotation. Unsupported or
 missing sprite frames fall back to the placeholder box; unresolved layer IDs
 are preserved as explicit missing-instance placeholders.
 
-### Parser regression tests
+### Parser and serializer regression tests
 
 Run locally with:
 
 ```bash
 python -m unittest discover -s tests -v
-python -m py_compile pizzamodtool.py gm_asset_pipeline.py
+python -m py_compile pizzamodtool.py gm_asset_pipeline.py gm_serialization.py
 ```
 
 GitHub Actions runs the same checks on pushes and pull requests.
