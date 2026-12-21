@@ -782,7 +782,8 @@ def parse_room_layers(data, room_chunk, object_resources, version):
                         pre_create = _safe_i32(data, cursor) if version.bytecode >= 16 and cursor + 4 <= len(data) else -1
                         object_name = object_names[object_id] if 0 <= object_id < len(object_names) else f"obj_{object_id}"
                         sprite_name = object_resources[object_id].sprite_name if 0 <= object_id < len(object_resources) else ""
-                        item = {"id": instance_id, "object_index": object_id, "object_name": object_name,
+                        item = {"id": instance_id, "data_offset": inst_ptr,
+                                "object_index": object_id, "object_name": object_name,
                                 "sprite_name": sprite_name, "x": x, "y": y, "scale_x": scale_x,
                                 "scale_y": scale_y, "image_index": image_index, "rotation": rotation,
                                 "color": color, "creation_code": creation_code, "pre_create_code": pre_create}
@@ -943,3 +944,61 @@ def disassemble_gml_bytecode(payload, bytecode_version):
     if pos < len(payload):
         lines.append(f"\\n// {len(payload) - pos} trailing byte(s) not decoded at offset 0x{pos:X}")
     return "\\n".join(lines)
+
+
+def write_room_instance_positions(source_path: Path, output_path: Path,
+                                  instances: list[tuple[int, int, int]],
+                                  expected_offsets: set[int]) -> int:
+    """Copy a data.win and patch X/Y for every original parsed GMS2 room instance.
+
+    Each tuple is (absolute instance-record offset, x, y). This intentionally
+    refuses additions/deletions and duplicate/unknown offsets: changing pointer
+    tables or variable-length room records requires a version-specific serializer.
+    """
+    import shutil
+    import tempfile
+
+    source_path = Path(source_path)
+    output_path = Path(output_path)
+    if not source_path.is_file():
+        raise FileNotFoundError(source_path)
+    if source_path.resolve() == output_path.resolve():
+        raise ValueError("Save As must not overwrite the source data.win.")
+    offsets = [item[0] for item in instances]
+    if len(offsets) != len(set(offsets)):
+        raise ValueError("Duplicate room-instance record offsets were found.")
+    if set(offsets) != set(expected_offsets):
+        raise ValueError(
+            "This safe save mode only supports moving existing room instances. "
+            "Adding or deleting instances requires rebuilding room pointer and layer arrays."
+        )
+    for offset, x, y in instances:
+        if offset < 0 or offset > 0xFFFFFFFF - 8:
+            raise ValueError(f"Invalid room-instance offset: {offset}")
+        if not (-0x80000000 <= x <= 0x7FFFFFFF and -0x80000000 <= y <= 0x7FFFFFFF):
+            raise ValueError("Room instance coordinates exceed signed 32-bit limits.")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{output_path.name}.", suffix=".tmp", dir=str(output_path.parent)
+    )
+    os.close(fd)
+    temporary = Path(temporary_name)
+    try:
+        shutil.copyfile(source_path, temporary)
+        size = temporary.stat().st_size
+        with temporary.open("r+b") as handle:
+            if handle.read(4) != b"FORM":
+                raise ValueError("Source is not a GameMaker FORM data.win.")
+            for offset, x, y in instances:
+                if offset + 8 > size:
+                    raise ValueError(f"Room instance at 0x{offset:X} extends past EOF.")
+                handle.seek(offset)
+                handle.write(struct.pack("<ii", x, y))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, output_path)
+        return len(instances)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
