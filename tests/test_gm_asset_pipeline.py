@@ -63,7 +63,7 @@ class GameMakerDecoderTests(unittest.TestCase):
 
     def test_decodes_run_and_index_qoi_pixels(self):
         # First pixel is opaque black; the second repeats it with a run opcode.
-        qoi = b"fioq" + struct.pack("<HHI", 2, 1, 2) + bytes((0xC0, 0x40))
+        qoi = b"fioq" + struct.pack("<HHI", 2, 1, 2) + bytes((0x40, 0x40))
         width, height, bgra = decode_gm_qoi(qoi)
         self.assertEqual((width, height), (2, 1))
         self.assertEqual(bgra, bytes((0, 0, 0, 255)) * 2)
