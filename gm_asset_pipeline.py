@@ -198,3 +198,634 @@ def find_bank_files(game_file: Path) -> list[Path]:
         except OSError:
             continue
     return sorted(found.values(), key=lambda p: p.name.casefold())
+
+# ---------------------------------------------------------------------------
+# Version-aware GameMaker resource readers
+# ---------------------------------------------------------------------------
+
+import bz2
+
+
+@dataclass
+class GameMakerVersion:
+    bytecode: int = 0
+    major: int = 0
+    minor: int = 0
+    release: int = 0
+    build: int = 0
+    label: str = "unknown"
+    gms2: bool = False
+    gm2022_1: bool = False
+    gm2022_3: bool = False
+    gm2022_5: bool = False
+    gm2022_9: bool = False
+
+
+@dataclass
+class SpriteFrame:
+    index: int
+    tpag_item_index: int
+    texture_page_id: int
+    source_x: int
+    source_y: int
+    source_width: int
+    source_height: int
+    target_x: int
+    target_y: int
+    target_width: int
+    target_height: int
+    bounding_width: int
+    bounding_height: int
+
+
+@dataclass
+class SpriteResource:
+    index: int
+    name: str
+    width: int
+    height: int
+    origin_x: int
+    origin_y: int
+    special: bool = False
+    sprite_version: int = 0
+    sprite_type: int = 0
+    frames: list[SpriteFrame] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ObjectResource:
+    index: int
+    name: str
+    sprite_index: int
+    sprite_name: str = ""
+
+
+@dataclass
+class TexturePage:
+    index: int
+    width: int
+    height: int
+    format: str
+    file_offset: int
+    block_size: int
+    bgra: bytes | None = None
+    warning: str = ""
+
+
+@dataclass
+class RoomLayer:
+    name: str
+    layer_id: int
+    layer_type: int
+    depth: int
+    instance_ids: list[int] = field(default_factory=list)
+
+
+@dataclass
+class ParsedRoom:
+    index: int
+    name: str
+    offset: int
+    width: int
+    height: int
+    instances: list[dict] = field(default_factory=list)
+    layers: list[RoomLayer] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _safe_u32(data, offset):
+    if offset < 0 or offset + 4 > len(data):
+        raise ValueError("uint32 read outside file")
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+def _safe_i32(data, offset):
+    if offset < 0 or offset + 4 > len(data):
+        raise ValueError("int32 read outside file")
+    return struct.unpack_from("<i", data, offset)[0]
+
+
+def _safe_f32(data, offset):
+    if offset < 0 or offset + 4 > len(data):
+        raise ValueError("float read outside file")
+    return struct.unpack_from("<f", data, offset)[0]
+
+
+def _read_gm_string(data, ptr):
+    if not ptr or ptr < 4 or ptr >= len(data):
+        return ""
+    try:
+        length = _safe_u32(data, ptr - 4)
+        if length > 1_000_000 or ptr + length > len(data):
+            return ""
+        return bytes(data[ptr:ptr + length]).decode("utf-8", "replace")
+    except (ValueError, struct.error):
+        return ""
+
+
+def _pointer_list(data, list_ptr, max_count=200_000):
+    if not list_ptr or list_ptr + 4 > len(data):
+        return []
+    count = _safe_u32(data, list_ptr)
+    if count > max_count or list_ptr + 4 + count * 4 > len(data):
+        return []
+    return [_safe_u32(data, list_ptr + 4 + i * 4) for i in range(count)]
+
+
+def detect_game_maker_version(data, chunks):
+    """Read GEN8's stored VM bytecode version and infer newer format gates from chunks."""
+    result = GameMakerVersion()
+    gen = chunks.get("GEN8")
+    if not gen:
+        return result
+    start, size = gen
+    if size < 64 or start + 64 > len(data):
+        return result
+    result.bytecode = data[start + 1]
+    result.major, result.minor, result.release, result.build = struct.unpack_from("<4I", data, start + 44)
+    result.gms2 = result.major >= 2 or any(k in chunks for k in ("SEQN", "TGIN", "FEDS"))
+    # Chunk markers are authoritative lower bounds for these structural changes.
+    result.gm2022_1 = "FEAT" in chunks or "FEDS" in chunks or "TGIN" in chunks
+    result.gm2022_3 = "TGIN" in chunks or "SEQN" in chunks
+    result.gm2022_5 = result.gm2022_3
+    result.gm2022_9 = False
+    if "TGIN" in chunks and "TXTR" in chunks:
+        tx_start, tx_size = chunks["TXTR"]
+        try:
+            count = _safe_u32(data, tx_start)
+            if count and tx_start + 4 + count * 4 <= tx_start + tx_size:
+                first = _safe_u32(data, tx_start + 4)
+                if first + 28 <= len(data):
+                    block = _safe_u32(data, first + 8)
+                    width = _safe_i32(data, first + 12)
+                    height = _safe_i32(data, first + 16)
+                    blob_ptr = _safe_u32(data, first + 24)
+                    magic = bytes(data[blob_ptr:blob_ptr + 4]) if blob_ptr + 4 <= len(data) else b""
+                    result.gm2022_9 = (
+                        0 < block <= 256 * 1024 * 1024
+                        and 0 < width <= 16384 and 0 < height <= 16384
+                        and magic in (b"2zoq", b"fioq", b"\\x89PNG", b"DDS ")
+                    )
+        except (ValueError, struct.error):
+            pass
+    if result.gm2022_9:
+        result.label = "GameMaker 2022.9+ texture layout"
+    elif "FEDS" in chunks:
+        result.label = "GameMaker 2.3.6+ (FEDS); bytecode " + str(result.bytecode)
+    elif "SEQN" in chunks:
+        result.label = "GameMaker 2.3+; bytecode " + str(result.bytecode)
+    else:
+        result.label = f"runtime {result.major}.{result.minor}.{result.release}.{result.build}; bytecode {result.bytecode}"
+    return result
+
+
+def decode_gm_qoi(qoi_data, max_pixels=64_000_000):
+    """Decode GameMaker's fioq QOI variant to BGRA bytes."""
+    if len(qoi_data) < 12 or qoi_data[:4] != b"fioq":
+        raise ValueError("Invalid GameMaker QOI header")
+    width, height = struct.unpack_from("<HH", qoi_data, 4)
+    payload_len = _safe_u32(qoi_data, 8)
+    if width <= 0 or height <= 0 or width * height > max_pixels:
+        raise ValueError(f"Unsafe QOI dimensions {width}x{height}")
+    if payload_len > len(qoi_data) - 12:
+        raise ValueError("QOI payload length exceeds texture block")
+    src = memoryview(qoi_data)[12:12 + payload_len]
+    out = bytearray(width * height * 4)
+    index = bytearray(64 * 4)
+    r, g, b, a = 0, 0, 0, 255
+    pos = 0
+    run = 0
+    for pixel in range(width * height):
+        if run:
+            run -= 1
+        else:
+            if pos >= len(src):
+                raise ValueError("QOI stream ended before all pixels were decoded")
+            b1 = src[pos]
+            pos += 1
+            if (b1 & 0xC0) == 0x00:
+                ip = (b1 & 0x3F) * 4
+                r, g, b, a = index[ip:ip + 4]
+            elif (b1 & 0xE0) == 0x40:
+                run = b1 & 0x1F
+            elif (b1 & 0xE0) == 0x60:
+                if pos >= len(src): raise ValueError("Truncated QOI run")
+                run = (((b1 & 0x1F) << 8) | src[pos]) + 32
+                pos += 1
+            elif (b1 & 0xC0) == 0x80:
+                r = (r + ((b1 >> 4 & 3) - 2)) & 255
+                g = (g + ((b1 >> 2 & 3) - 2)) & 255
+                b = (b + ((b1 & 3) - 2)) & 255
+            elif (b1 & 0xE0) == 0xC0:
+                if pos >= len(src): raise ValueError("Truncated QOI diff16")
+                b2 = src[pos]; pos += 1
+                merged = (b1 << 8) | b2
+                r = (r + (((merged >> 5) & 0x3F) - 32)) & 255
+                g = (g + (((merged >> 2) & 0x07) - 4)) & 255
+                b = (b + ((merged & 0x03) - 2)) & 255
+            elif (b1 & 0xF0) == 0xE0:
+                if pos + 2 > len(src): raise ValueError("Truncated QOI diff24")
+                b2, b3 = src[pos], src[pos + 1]; pos += 2
+                merged = (b1 << 16) | (b2 << 8) | b3
+                dr = ((merged >> 15) & 0x1F) - 16
+                dg = ((merged >> 7) & 0xFF) - 128
+                db = (merged & 0x7F) - 64
+                da = (merged >> 24) & 0x0F
+                # GameMaker's packed 24-bit form uses signed 5/8/7-bit deltas.
+                r = (r + dr) & 255
+                g = (g + dg) & 255
+                b = (b + db) & 255
+                a = (a + da) & 255
+            elif (b1 & 0xF0) == 0xF0:
+                if b1 & 8:
+                    if pos >= len(src): raise ValueError("Truncated QOI color")
+                    r = src[pos]; pos += 1
+                if b1 & 4:
+                    if pos >= len(src): raise ValueError("Truncated QOI color")
+                    g = src[pos]; pos += 1
+                if b1 & 2:
+                    if pos >= len(src): raise ValueError("Truncated QOI color")
+                    b = src[pos]; pos += 1
+                if b1 & 1:
+                    if pos >= len(src): raise ValueError("Truncated QOI color")
+                    a = src[pos]; pos += 1
+            ip = ((r ^ g ^ b ^ a) & 63) * 4
+            index[ip:ip + 4] = bytes((r, g, b, a))
+        out[pixel * 4:pixel * 4 + 4] = bytes((b, g, r, a))
+    return width, height, bytes(out)
+
+
+def decode_texture_blob(blob, gm2022_5=True):
+    """Decode PNG, GameMaker QOI, and BZip2+QOI TXTR blobs."""
+    if blob.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
+        # PNG chunk walking bounds the image; Qt handles pixel decoding.
+        pos = 8
+        while pos + 12 <= len(blob):
+            n = struct.unpack_from(">I", blob, pos)[0]
+            if n > len(blob) - pos - 12:
+                raise ValueError("PNG chunk extends past TXTR block")
+            kind = blob[pos + 4:pos + 8]
+            pos += n + 12
+            if kind == b"IEND":
+                return ("PNG", 0, 0, None, blob[:pos])
+        raise ValueError("PNG IEND not found inside TXTR block")
+    if blob.startswith(b"fioq"):
+        w, h, bgra = decode_gm_qoi(blob)
+        return ("QOI", w, h, bgra, None)
+    if blob.startswith(b"2zoq"):
+        if len(blob) < 12:
+            raise ValueError("Truncated BZip2+QOI header")
+        w, h = struct.unpack_from("<HH", blob, 4)
+        # 2022.5+ stores the expected decompressed QOI size in the 12-byte header.
+        payload = bz2.decompress(blob[12:] if gm2022_5 else blob[8:])
+        if w <= 0 or h <= 0 or w * h > 64_000_000:
+            raise ValueError(f"Unsafe BZip2+QOI dimensions {w}x{h}")
+        if payload[:4] != b"fioq":
+            raise ValueError("BZip2 payload is not GameMaker QOI")
+        qw, qh, bgra = decode_gm_qoi(payload)
+        if (qw, qh) != (w, h):
+            raise ValueError("QOI dimensions disagree with BZip2 header")
+        return ("BZ2+QOI", w, h, bgra, None)
+    if blob.startswith(b"DDS "):
+        return ("DDS", 0, 0, None, blob)
+    raise ValueError(f"Unsupported TXTR image magic: {blob[:4]!r}")
+
+
+def parse_texture_pages(data, txtr_chunk, version):
+    """Read TXTR pointer records and decode each embedded page without loading all pages twice."""
+    pages, warnings = [], []
+    start, size = txtr_chunk
+    if size < 4:
+        return pages, ["TXTR chunk is too small."]
+    try:
+        count = _safe_u32(data, start)
+        if count > MAX_POINTERS or start + 4 + count * 4 > start + size:
+            return pages, ["TXTR pointer table is invalid."]
+        for index in range(count):
+            entry = _safe_u32(data, start + 4 + index * 4)
+            try:
+                if version.gm2022_9:
+                    if entry + 28 > len(data): raise ValueError("texture record is truncated")
+                    block_size = _safe_u32(data, entry + 8)
+                    width = _safe_i32(data, entry + 12)
+                    height = _safe_i32(data, entry + 16)
+                    blob_ptr = _safe_u32(data, entry + 24)
+                elif version.gm2022_3:
+                    if entry + 16 > len(data): raise ValueError("texture record is truncated")
+                    block_size = 0
+                    width = height = 0
+                    blob_ptr = _safe_u32(data, entry + 12)
+                else:
+                    if entry + 12 > len(data): raise ValueError("texture record is truncated")
+                    block_size = 0
+                    width = height = 0
+                    blob_ptr = _safe_u32(data, entry + 8)
+                if not blob_ptr:
+                    pages.append(TexturePage(index, width, height, "external", 0, block_size, warning="External texture page; not embedded in TXTR."))
+                    continue
+                if blob_ptr >= len(data):
+                    raise ValueError("texture blob pointer is outside the file")
+                if not block_size:
+                    # Old formats have no serialized blob length; use the next aligned blob pointer.
+                    next_ptrs = []
+                    for j in range(count):
+                        other = _safe_u32(data, start + 4 + j * 4)
+                        if other == entry: continue
+                        candidate = _safe_u32(data, other + (24 if version.gm2022_9 else 12 if version.gm2022_3 else 8))
+                        if candidate > blob_ptr and candidate < len(data):
+                            next_ptrs.append(candidate)
+                    bound = min(next_ptrs) if next_ptrs else len(data)
+                    block_size = bound - blob_ptr
+                if block_size <= 0 or blob_ptr + block_size > len(data):
+                    raise ValueError("texture block bounds are invalid")
+                blob = bytes(data[blob_ptr:blob_ptr + block_size])
+                fmt, decoded_w, decoded_h, bgra, png = decode_texture_blob(blob, version.gm2022_5)
+                pages.append(TexturePage(index, decoded_w or width, decoded_h or height, fmt, blob_ptr, block_size, bgra, "" if bgra is not None or png else "DDS page is identified but requires a DDS decoder."))
+                if png is not None:
+                    # Preserve PNG bytes in a sidecar-like dynamic attribute for UI use.
+                    pages[-1].png = png
+            except Exception as exc:
+                warnings.append(f"TXTR page {index}: {exc}")
+                pages.append(TexturePage(index, 0, 0, "unsupported", 0, 0, warning=str(exc)))
+    except (ValueError, struct.error) as exc:
+        warnings.append(f"TXTR parse failed: {exc}")
+    return pages, warnings
+
+
+def parse_sprite_resources(data, sprt_chunk, tpag_items):
+    """Parse SPRT metadata and frame-to-TPAG pointers for normal GameMaker sprites."""
+    sprites, warnings = [], []
+    start, size = sprt_chunk
+    try:
+        count = _safe_u32(data, start)
+        if count > MAX_POINTERS or start + 4 + count * 4 > start + size:
+            return sprites, ["SPRT pointer table is invalid."]
+        tpag_by_offset = {item.file_offset: item for item in tpag_items}
+        for index in range(count):
+            ptr = _safe_u32(data, start + 4 + index * 4)
+            try:
+                if ptr + 60 > len(data): raise ValueError("sprite header is truncated")
+                name = _read_gm_string(data, _safe_u32(data, ptr))
+                width, height = struct.unpack_from("<II", data, ptr + 4)
+                origin_x, origin_y = struct.unpack_from("<ii", data, ptr + 48)
+                marker = _safe_i32(data, ptr + 56)
+                cursor = ptr + 60
+                special = marker == -1
+                sprite_version = 0
+                sprite_type = 0
+                if special:
+                    sprite_version = _safe_u32(data, cursor); cursor += 4
+                    sprite_type = _safe_u32(data, cursor); cursor += 4
+                    # GMS2 sprites carry playback speed and speed type.
+                    cursor += 8
+                    if sprite_version >= 2:
+                        cursor += 4
+                    if sprite_version >= 3:
+                        cursor += 4
+                if special and sprite_type not in (0, 3):
+                    # SWF/Spine formats are not standard frame lists; keep metadata and explain.
+                    sprites.append(SpriteResource(index, name or f"<sprite_{index}>", width, height, origin_x, origin_y, special, sprite_version, sprite_type, [], [f"Special sprite type {sprite_type} is not a standard frame list."]))
+                    continue
+                if special and sprite_type == 3:
+                    cursor += 4  # VectorVersion precedes its texture list.
+                frame_count = _safe_u32(data, cursor)
+                if frame_count > 100_000 or cursor + 4 + frame_count * 4 > len(data):
+                    raise ValueError("sprite frame pointer list is invalid")
+                cursor += 4
+                frames = []
+                for frame_index in range(frame_count):
+                    tex_entry = _safe_u32(data, cursor + frame_index * 4)
+                    if not tex_entry or tex_entry + 4 > len(data):
+                        continue
+                    tpag_ptr = _safe_u32(data, tex_entry)
+                    item = tpag_by_offset.get(tpag_ptr)
+                    if item is None:
+                        continue
+                    frames.append(SpriteFrame(
+                        frame_index, item.index, item.texture_page_id,
+                        item.source_x, item.source_y, item.source_width, item.source_height,
+                        item.target_x, item.target_y, item.target_width, item.target_height,
+                        item.bounding_width, item.bounding_height
+                    ))
+                sprites.append(SpriteResource(index, name or f"<sprite_{index}>", width, height, origin_x, origin_y, special, sprite_version, sprite_type, frames))
+            except Exception as exc:
+                warnings.append(f"SPRT sprite {index}: {exc}")
+                sprites.append(SpriteResource(index, f"<sprite_{index}>", 0, 0, 0, 0, warnings=[str(exc)]))
+    except (ValueError, struct.error) as exc:
+        warnings.append(f"SPRT parse failed: {exc}")
+    return sprites, warnings
+
+
+def parse_object_resources(data, objt_chunk, sprite_resources):
+    """Resolve each OBJT resource's sprite ID to the corresponding SPRT resource."""
+    objects, warnings = [], []
+    start, size = objt_chunk
+    try:
+        count = _safe_u32(data, start)
+        if count > MAX_POINTERS or start + 4 + count * 4 > start + size:
+            return objects, ["OBJT pointer table is invalid."]
+        sprite_names = [s.name for s in sprite_resources]
+        for index in range(count):
+            ptr = _safe_u32(data, start + 4 + index * 4)
+            try:
+                if ptr + 8 > len(data): raise ValueError("object header is truncated")
+                name = _read_gm_string(data, _safe_u32(data, ptr))
+                sprite_id = _safe_i32(data, ptr + 4)
+                sprite_name = sprite_names[sprite_id] if 0 <= sprite_id < len(sprite_names) else ""
+                objects.append(ObjectResource(index, name or f"<object_{index}>", sprite_id, sprite_name))
+            except Exception as exc:
+                warnings.append(f"OBJT object {index}: {exc}")
+                objects.append(ObjectResource(index, f"<object_{index}>", -1, ""))
+    except (ValueError, struct.error) as exc:
+        warnings.append(f"OBJT parse failed: {exc}")
+    return objects, warnings
+
+
+def parse_room_layers(data, room_chunk, object_resources, version):
+    """Parse GMS2 room records, their GameObjects and layer-owned instance ID lists."""
+    rooms, warnings = [], []
+    start, size = room_chunk
+    try:
+        count = _safe_u32(data, start)
+        if count > MAX_POINTERS or start + 4 + count * 4 > start + size:
+            return rooms, ["ROOM pointer table is invalid."]
+        object_names = [o.name for o in object_resources]
+        for room_index in range(count):
+            room_ptr = _safe_u32(data, start + 4 + room_index * 4)
+            room_warnings = []
+            try:
+                if room_ptr + 90 > len(data): raise ValueError("room header is truncated")
+                name = _read_gm_string(data, _safe_u32(data, room_ptr)) or f"room_{room_index}"
+                width, height = struct.unpack_from("<II", data, room_ptr + 8)
+                if not (1 <= width <= 100_000 and 1 <= height <= 100_000):
+                    raise ValueError("room dimensions are outside safe bounds")
+                flags = _safe_u32(data, room_ptr + 30)
+                game_objects_ptr = _safe_u32(data, room_ptr + 42)
+                layers_ptr = _safe_u32(data, room_ptr + 79) if version.gms2 else 0
+                game_object_ptrs = _pointer_list(data, game_objects_ptr)
+                instances_by_id = {}
+                instances = []
+                for inst_ptr in game_object_ptrs:
+                    try:
+                        if inst_ptr + 36 > len(data): continue
+                        x, y = struct.unpack_from("<ii", data, inst_ptr)
+                        object_id = _safe_i32(data, inst_ptr + 8)
+                        instance_id = _safe_u32(data, inst_ptr + 12)
+                        creation_code = _safe_i32(data, inst_ptr + 16)
+                        scale_x, scale_y = struct.unpack_from("<ff", data, inst_ptr + 20)
+                        cursor = inst_ptr + 28
+                        image_speed, image_index = 0.0, 0
+                        if version.gm2022_9:
+                            # The ImageSpeed/ImageIndex pair appeared in 2.2.2.302;
+                            # for newer runtimes the fields are present.
+                            image_speed = _safe_f32(data, cursor); image_index = _safe_i32(data, cursor + 4); cursor += 8
+                        color = _safe_u32(data, cursor); rotation = _safe_f32(data, cursor + 4); cursor += 8
+                        pre_create = _safe_i32(data, cursor) if version.bytecode >= 16 and cursor + 4 <= len(data) else -1
+                        object_name = object_names[object_id] if 0 <= object_id < len(object_names) else f"obj_{object_id}"
+                        sprite_name = object_resources[object_id].sprite_name if 0 <= object_id < len(object_resources) else ""
+                        item = {"id": instance_id, "object_index": object_id, "object_name": object_name,
+                                "sprite_name": sprite_name, "x": x, "y": y, "scale_x": scale_x,
+                                "scale_y": scale_y, "image_index": image_index, "rotation": rotation,
+                                "color": color, "creation_code": creation_code, "pre_create_code": pre_create}
+                        instances.append(item)
+                        instances_by_id[instance_id] = item
+                    except (ValueError, struct.error) as exc:
+                        room_warnings.append(f"Room instance at 0x{inst_ptr:X}: {exc}")
+                layers = []
+                layer_ptrs = _pointer_list(data, layers_ptr) if layers_ptr else []
+                for layer_ptr in layer_ptrs:
+                    try:
+                        if layer_ptr + 29 > len(data): continue
+                        layer_name = _read_gm_string(data, _safe_u32(data, layer_ptr)) or "<unnamed layer>"
+                        layer_id = _safe_u32(data, layer_ptr + 4)
+                        layer_type = _safe_u32(data, layer_ptr + 8)
+                        depth = _safe_i32(data, layer_ptr + 12)
+                        cursor = layer_ptr + 29
+                        if version.gm2022_1:
+                            cursor += 1  # EffectEnabled
+                            cursor += 4  # EffectType string pointer
+                            effect_props_ptr = _safe_u32(data, cursor)
+                            cursor += 4
+                        layer = RoomLayer(layer_name, layer_id, layer_type, depth)
+                        if layer_type == 2:
+                            instance_count = _safe_u32(data, cursor)
+                            if instance_count > 1_000_000 or cursor + 4 + instance_count * 4 > len(data):
+                                raise ValueError("layer instance-ID array is invalid")
+                            layer.instance_ids = [_safe_u32(data, cursor + 4 + k * 4) for k in range(instance_count)]
+                        layers.append(layer)
+                    except Exception as exc:
+                        room_warnings.append(f"Room layer at 0x{layer_ptr:X}: {exc}")
+                # Prefer the layer ID lists as the canonical room ordering, but preserve all instances.
+                if layers:
+                    seen = set()
+                    ordered = []
+                    for layer in layers:
+                        for instance_id in layer.instance_ids:
+                            if instance_id in instances_by_id and instance_id not in seen:
+                                ordered.append(instances_by_id[instance_id]); seen.add(instance_id)
+                    ordered.extend(item for item in instances if item["id"] not in seen)
+                    instances = ordered
+                rooms.append(ParsedRoom(room_index, name, room_ptr, width, height, instances, layers, room_warnings))
+            except Exception as exc:
+                warnings.append(f"ROOM room {room_index}: {exc}")
+        return rooms, warnings
+    except (ValueError, struct.error) as exc:
+        return rooms, [f"ROOM parse failed: {exc}"]
+
+
+def disassemble_gml_bytecode(payload, bytecode_version):
+    """Decode instruction boundaries and operands for GameMaker bytecode 15-17.
+
+    This is a version-aware VM disassembly, not a source-level GML decompiler.
+    """
+    if bytecode_version not in (15, 16, 17):
+        return (f"Unsupported/legacy bytecode version {bytecode_version}; raw payload follows.\\n"
+                + inspect_compiled_payload(payload))
+    names = {
+        0x07:"conv",0x08:"mul",0x09:"div",0x0A:"rem",0x0B:"mod",0x0C:"add",0x0D:"sub",
+        0x0E:"and",0x0F:"or",0x10:"xor",0x11:"neg",0x12:"not",0x13:"shl",0x14:"shr",
+        0x15:"cmp",0x45:"pop",0x86:"dup",0x9C:"ret",0x9D:"exit",0x9E:"popz",
+        0xB6:"b",0xB7:"bt",0xB8:"bf",0xBA:"pushenv",0xBB:"popenv",
+        0xC0:"push",0xC1:"pushloc",0xC2:"pushglb",0xC3:"pushbltn",0x84:"pushi",
+        0xD9:"call",0x99:"callv",0xFF:"break"
+    }
+    types = {0:"double",1:"float",2:"int32",3:"int64",4:"bool",5:"variable",6:"string",
+             7:"instance",8:"delete",9:"undefined",10:"uint",15:"int16"}
+    old_map = {0x03:0x07,0x04:0x08,0x05:0x09,0x06:0x0A,0x07:0x0B,0x08:0x0C,
+               0x09:0x0D,0x0A:0x0E,0x0B:0x0F,0x0C:0x10,0x0D:0x11,0x0E:0x12,
+               0x0F:0x13,0x10:0x14,0x11:0x15,0x12:0x15,0x13:0x15,0x14:0x15,
+               0x16:0x15,0x41:0x45,0x82:0x86,0xB7:0xB6,0xB8:0xB7,0xB9:0xB8,
+               0xBB:0xBA,0x9D:0x9C,0x9E:0x9D,0x9F:0x9E,0xBC:0xBB,0xDA:0xD9}
+    lines = [f"// GameMaker VM bytecode {bytecode_version} — instruction disassembly",
+             "// Operands are decoded where their encoding is known; this is not reconstructed GML source.",
+             f"// Payload: {len(payload):,} bytes", ""]
+    pos = 0
+    while pos + 4 <= len(payload):
+        first = struct.unpack_from("<I", payload, pos)[0]
+        raw_op = (first >> 24) & 255
+        op = old_map.get(raw_op, raw_op) if bytecode_version <= 14 else raw_op
+        name = names.get(op)
+        if name is None:
+            lines.append(f"{pos // 4:06X}  .word 0x{first:08X}  ; unknown opcode 0x{raw_op:02X}; stopped")
+            break
+        type_byte = (first >> 16) & 255
+        type_name = types.get(type_byte & 15, f"type_{type_byte:02X}")
+        consumed = 4
+        operand = ""
+        if op in (0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,0x10,0x11,0x12,0x13,0x14,0x15):
+            t1 = types.get((first >> 16) & 15, "unknown")
+            t2 = types.get((first >> 20) & 15, "unknown")
+            operand = f".{t1}" + (f".{t2}" if op not in (0x11,0x12) else "")
+            if op == 0x15:
+                operand += f" cmp={((first >> 8) & 255)}"
+        elif op in (0xB6,0xB7,0xB8,0xBA,0xBB):
+            jump = first & 0xFFFFFF
+            if jump & 0x800000: jump -= 0x1000000
+            operand = f" -> word {(pos // 4) + jump:+d}"
+            if (first & 0xFFFFFF) == 0xF00000: operand = " <drop>"
+        elif op in (0xC0,0xC1,0xC2,0xC3,0x84):
+            if op == 0x84:
+                operand = f" {struct.unpack_from('<h', payload, pos)[0] & 0xFFFF}"
+            elif type_byte == 15:
+                operand = f".int16 {struct.unpack_from('<h', payload, pos)[0]}"
+            elif type_byte == 0:
+                if pos + 12 > len(payload): operand = " <truncated double>"
+                else: operand = f".double {struct.unpack_from('<d', payload, pos + 4)[0]!r}"; consumed = 12
+            elif type_byte == 3:
+                if pos + 12 > len(payload): operand = " <truncated int64>"
+                else: operand = f".int64 {struct.unpack_from('<q', payload, pos + 4)[0]}"; consumed = 12
+            elif type_byte in (2,5,6,10,1):
+                if pos + 8 > len(payload): operand = " <truncated operand>"
+                else:
+                    value = _safe_u32(payload, pos + 4)
+                    operand = f".{types.get(type_byte, 'unknown')} 0x{value:08X}"
+                    consumed = 8
+            else:
+                operand = f".{types.get(type_byte, 'unknown')}"
+        elif op == 0x45:
+            t1 = (first >> 16) & 15
+            operand = f".{types.get(t1, 'unknown')}"
+            if t1 != 15:
+                if pos + 8 > len(payload): operand += " <truncated variable ref>"
+                else: operand += f" ref=0x{_safe_u32(payload, pos + 4):08X}"; consumed = 8
+        elif op == 0xD9:
+            if pos + 8 > len(payload): operand = " <truncated call target>"
+            else: operand = f".{type_name} target=0x{_safe_u32(payload, pos + 4):08X} argc={first & 0xFFFF}"; consumed = 8
+        elif op == 0xFF:
+            ext = struct.unpack_from("<h", payload, pos)[0]
+            operand = f".{type_name} extended={ext}"
+            if type_byte == 2:
+                if pos + 8 > len(payload): operand += " <truncated int32>"
+                else: operand += f" arg={_safe_i32(payload, pos + 4)}"; consumed = 8
+        elif op == 0x86:
+            operand = f".{type_name} extra={(first & 255)}"
+        elif op == 0x99:
+            operand = f".{type_name} extra={(first & 255)}"
+        elif op in (0x9C,0x9D,0x9E):
+            operand = f".{type_name}"
+        lines.append(f"{pos // 4:06X}  {name}{operand}  ; {payload[pos:pos + consumed].hex(' ').upper()}")
+        pos += consumed
+    if pos < len(payload):
+        lines.append(f"\\n// {len(payload) - pos} trailing byte(s) not decoded at offset 0x{pos:X}")
+    return "\\n".join(lines)
