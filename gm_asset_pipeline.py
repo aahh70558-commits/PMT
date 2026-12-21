@@ -44,6 +44,7 @@ class TexturePageItem:
     bounding_width: int
     bounding_height: int
     texture_page_id: int
+    file_offset: int = 0
 
 
 @dataclass
@@ -154,11 +155,11 @@ def parse_tpag_items(data: bytes | mmap.mmap, chunk_offset: int, chunk_size: int
         if ptr < table_end or ptr + 22 > payload_end:
             warnings.append(f"TPAG item {index}: pointer is outside the record area.")
             continue
-        sx, sy, sw, sh, tx, ty, tw, th, bw, bh, page_id = struct.unpack_from("<11H", data, ptr)
+        sx, sy, sw, sh, tx, ty, tw, th, bw, bh, page_id = struct.unpack_from("<10Hh", data, ptr)
         if sw == 0 or sh == 0 or bw == 0 or bh == 0:
             warnings.append(f"TPAG item {index}: zero-sized atlas rectangle; skipped.")
             continue
-        items.append(TexturePageItem(index, sx, sy, sw, sh, tx, ty, tw, th, bw, bh, page_id))
+        items.append(TexturePageItem(index, sx, sy, sw, sh, tx, ty, tw, th, bw, bh, page_id, ptr))
     return items, warnings
 
 
@@ -271,6 +272,7 @@ class TexturePage:
     block_size: int
     bgra: bytes | None = None
     warning: str = ""
+    png: bytes | None = None
 
 
 @dataclass
@@ -346,9 +348,9 @@ def detect_game_maker_version(data, chunks):
     result.major, result.minor, result.release, result.build = struct.unpack_from("<4I", data, start + 44)
     result.gms2 = result.major >= 2 or any(k in chunks for k in ("SEQN", "TGIN", "FEDS"))
     # Chunk markers are authoritative lower bounds for these structural changes.
-    result.gm2022_1 = "FEAT" in chunks or "FEDS" in chunks or "TGIN" in chunks
-    result.gm2022_3 = "TGIN" in chunks or "SEQN" in chunks
-    result.gm2022_5 = result.gm2022_3
+    result.gm2022_1 = any(k in chunks for k in ("FEAT", "PSEM", "UILR"))
+    result.gm2022_3 = False
+    result.gm2022_5 = False
     result.gm2022_9 = False
     if "TGIN" in chunks and "TXTR" in chunks:
         tx_start, tx_size = chunks["TXTR"]
@@ -421,18 +423,23 @@ def decode_gm_qoi(qoi_data, max_pixels=64_000_000):
                 if pos >= len(src): raise ValueError("Truncated QOI diff16")
                 b2 = src[pos]; pos += 1
                 merged = (b1 << 8) | b2
-                r = (r + (((merged >> 5) & 0x3F) - 32)) & 255
-                g = (g + (((merged >> 2) & 0x07) - 4)) & 255
-                b = (b + ((merged & 0x03) - 2)) & 255
+                def signed(value, bits):
+                    sign = 1 << (bits - 1)
+                    return (value ^ sign) - sign
+                r = (r + signed((merged >> 8) & 0x1F, 5)) & 255
+                g = (g + signed((merged >> 4) & 0x0F, 4)) & 255
+                b = (b + signed(merged & 0x0F, 4)) & 255
             elif (b1 & 0xF0) == 0xE0:
                 if pos + 2 > len(src): raise ValueError("Truncated QOI diff24")
                 b2, b3 = src[pos], src[pos + 1]; pos += 2
                 merged = (b1 << 16) | (b2 << 8) | b3
-                dr = ((merged >> 15) & 0x1F) - 16
-                dg = ((merged >> 7) & 0xFF) - 128
-                db = (merged & 0x7F) - 64
-                da = (merged >> 24) & 0x0F
-                # GameMaker's packed 24-bit form uses signed 5/8/7-bit deltas.
+                def signed(value, bits):
+                    sign = 1 << (bits - 1)
+                    return (value ^ sign) - sign
+                dr = signed((merged >> 15) & 0x1F, 5)
+                dg = signed((merged >> 10) & 0x1F, 5)
+                db = signed((merged >> 5) & 0x1F, 5)
+                da = signed(merged & 0x1F, 5)
                 r = (r + dr) & 255
                 g = (g + dg) & 255
                 b = (b + db) & 255
@@ -705,8 +712,10 @@ def parse_room_layers(data, room_chunk, object_resources, version):
                         if version.gm2022_1:
                             cursor += 1  # EffectEnabled
                             cursor += 4  # EffectType string pointer
-                            effect_props_ptr = _safe_u32(data, cursor)
-                            cursor += 4
+                            effect_count = _safe_u32(data, cursor)
+                            if effect_count > 4096 or cursor + 4 + effect_count * 12 > len(data):
+                                raise ValueError("layer effect-property list is invalid")
+                            cursor += 4 + effect_count * 12
                         layer = RoomLayer(layer_name, layer_id, layer_type, depth)
                         if layer_type == 2:
                             instance_count = _safe_u32(data, cursor)
