@@ -28,3 +28,41 @@ The patch tab compares two files. It does not yet serialize unsaved room/object
 editor changes into a modified `data.win`, so those changes must first exist in
 the selected modified file. To apply a patch, use
 `xdelta3 -d -s original patch.xdelta reconstructed.data.win`.
+
+
+## Resource parsing and previews
+
+The shared parser now follows the GameMaker resource references used by the
+vanilla Pizza Tower data file:
+
+- **GML / CODE:** reads the VM bytecode version from GEN8 and disassembles
+  bytecode 15–17 instructions with operand-aware decoding. This is a VM
+  disassembly, not a source-level GML decompiler; unsupported VM versions stay
+  labeled as raw compiled payloads.
+- **SPRT → TPAG:** reads sprite dimensions, origins, special-sprite metadata,
+  and normal/vector frame pointers, then resolves each frame to its TPAG atlas
+  rectangle.
+- **TXTR:** reads version-gated texture records and decodes GameMaker's
+  `2zoq` BZip2+QOI / `fioq` QOI formats. Page decoding is lazy: PMT reads page
+  metadata at load time and only decompresses pages when previewed, used by a
+  room sprite, or exported. PNG pages are also supported. DDS pages are
+  identified but are not yet rendered by PMT.
+- **OBJT → SPRT:** resolves each object's sprite resource ID to its SPRT entry.
+- **ROOM layers:** reads GMS2 room GameObjects, layer records, and instance-ID
+  arrays, then resolves the IDs back to object instances and their sprite names.
+
+Special SWF/Spine sprite payloads, nonstandard external texture groups, full
+GMS2 asset/tile-layer rendering, and source-level GML reconstruction remain
+outside this parser pass. Room previews draw the first available normal sprite
+frame; unsupported or missing sprite frames fall back to the placeholder box.
+
+### Parser regression tests
+
+Run locally with:
+
+```bash
+python -m unittest discover -s tests -v
+python -m py_compile pizzamodtool.py gm_asset_pipeline.py
+```
+
+GitHub Actions runs the same checks on pushes and pull requests.
