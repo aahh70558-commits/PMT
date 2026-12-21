@@ -20,6 +20,7 @@ import struct
 import sys
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,7 +31,7 @@ from PySide6.QtGui import (
 )
 from gm_asset_pipeline import (
     parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared, inspect_compiled_payload,
-    detect_game_maker_version, parse_sprite_resources, parse_texture_pages,
+    detect_game_maker_version, parse_sprite_resources, parse_texture_pages, find_bank_files,
     parse_object_resources, parse_room_layers, disassemble_gml_bytecode, decode_texture_blob
 )
 
@@ -705,6 +706,9 @@ class PizzaModTool(QMainWindow):
         self._room_batch_size = 64
         self._selected_sprite_index: int | None = None
         self._next_instance_id = 100000
+        self._xdelta_temp_dir: Path | None = None
+        self._xdelta_base_path: Path | None = None
+        self._xdelta_applied_path: Path | None = None
 
         self._build_ui()
         self._build_menu()
@@ -961,11 +965,41 @@ class PizzaModTool(QMainWindow):
     def _build_xdelta_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.addWidget(QLabel("<b>Create an .xdelta patch</b>"))
+        layout.addWidget(QLabel("<b>Open, inspect and create .xdelta patches</b>"))
         layout.addWidget(QLabel(
-            "Choose the clean/original data.win as the source and the edited data.win "
-            "as the target. PMT writes a patch that transforms the source into the target."
+            "Apply an existing patch to its clean vanilla data.win, inspect the patched game, "
+            "then export the applied data.win and use it as the target when rebuilding a patch."
         ))
+
+        patch_row = QHBoxLayout()
+        self.xdelta_patch_input = QLineEdit()
+        self.xdelta_patch_input.setPlaceholderText("Existing .xdelta patch")
+        patch_btn = QPushButton("Browse patch…")
+        patch_btn.clicked.connect(self._browse_xdelta_patch)
+        patch_row.addWidget(QLabel("Patch:"))
+        patch_row.addWidget(self.xdelta_patch_input, 1)
+        patch_row.addWidget(patch_btn)
+        layout.addLayout(patch_row)
+
+        base_row = QHBoxLayout()
+        self.xdelta_base_input = QLineEdit()
+        self.xdelta_base_input.setPlaceholderText("Clean vanilla data.win required by this patch")
+        base_btn = QPushButton("Browse base…")
+        base_btn.clicked.connect(lambda: self._browse_xdelta_file(self.xdelta_base_input))
+        base_row.addWidget(QLabel("Base:"))
+        base_row.addWidget(self.xdelta_base_input, 1)
+        base_row.addWidget(base_btn)
+        layout.addLayout(base_row)
+
+        apply_row = QHBoxLayout()
+        self.xdelta_apply_btn = QPushButton("Apply patch and open in PMT")
+        self.xdelta_apply_btn.clicked.connect(self.apply_xdelta_patch)
+        self.xdelta_export_btn = QPushButton("Export applied data.win…")
+        self.xdelta_export_btn.clicked.connect(self.export_applied_xdelta_data)
+        self.xdelta_export_btn.setEnabled(False)
+        apply_row.addWidget(self.xdelta_apply_btn)
+        apply_row.addWidget(self.xdelta_export_btn)
+        layout.addLayout(apply_row)
 
         source_row = QHBoxLayout()
         self.xdelta_source = QLineEdit()
@@ -998,8 +1032,9 @@ class PizzaModTool(QMainWindow):
         layout.addLayout(output_row)
 
         self.xdelta_info = QLabel(
-            "Requires xdelta3 on PATH. This exports a binary difference between two files; "
-            "it does not apply unsaved editor changes to data.win."
+            "Requires xdelta3 on PATH. Applying a patch opens its resulting data.win for inspection. "
+            "PMT's current resource editors are preview/session tools and do not yet serialize edits "
+            "back into GameMaker chunks; export the applied file before making external binary edits."
         )
         self.xdelta_info.setWordWrap(True)
         layout.addWidget(self.xdelta_info)
@@ -1009,6 +1044,92 @@ class PizzaModTool(QMainWindow):
         layout.addWidget(self.xdelta_create_btn)
         layout.addStretch(1)
         return tab
+
+    def _browse_xdelta_patch(self):
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Open XDelta patch", str(Path.home()),
+            "XDelta patches (*.xdelta *.vcdiff);;All files (*)"
+        )
+        if filename:
+            self.xdelta_patch_input.setText(filename)
+
+    def apply_xdelta_patch(self):
+        patch = Path(self.xdelta_patch_input.text().strip()).expanduser()
+        base = Path(self.xdelta_base_input.text().strip()).expanduser()
+        if not patch.is_file() or patch.suffix.lower() not in (".xdelta", ".vcdiff"):
+            QMessageBox.warning(self, "Missing patch", "Choose an existing .xdelta patch.")
+            return
+        if not base.is_file():
+            QMessageBox.warning(self, "Missing base file", "Choose the clean vanilla data.win required by this patch.")
+            return
+        try:
+            with base.open("rb") as handle:
+                if handle.read(4) != b"FORM":
+                    raise ValueError("The selected base file does not start with a GameMaker FORM header.")
+        except OSError as exc:
+            QMessageBox.critical(self, "Cannot read base file", str(exc))
+            return
+        executable = shutil.which("xdelta3") or shutil.which("xdelta")
+        if not executable:
+            QMessageBox.critical(self, "xdelta3 not found", "Install xdelta3 and make sure it is available on PATH.")
+            return
+
+        workdir = Path(tempfile.mkdtemp(prefix="pmt_xdelta_"))
+        output = workdir / "patched_data.win"
+        try:
+            completed = subprocess.run(
+                [executable, "-d", "-s", str(base), str(patch), str(output)],
+                capture_output=True, text=True, timeout=900, check=False
+            )
+            if completed.returncode != 0 or not output.is_file():
+                output.unlink(missing_ok=True)
+                detail = (completed.stderr or completed.stdout or "xdelta3 did not produce an output file").strip()
+                raise RuntimeError(detail)
+            with output.open("rb") as handle:
+                if handle.read(4) != b"FORM":
+                    raise ValueError("Patch output is not a valid GameMaker FORM data.win.")
+            # Keep the temporary file alive for the loaded scanner and export action.
+            old_temp = self._xdelta_temp_dir
+            self._xdelta_temp_dir = workdir
+            self._xdelta_base_path = base.resolve()
+            self._xdelta_applied_path = output
+            self.xdelta_source.setText(str(base.resolve()))
+            self.xdelta_target.setText("")
+            self.xdelta_export_btn.setEnabled(True)
+            self.load_file(output)
+            if old_temp and old_temp.exists():
+                shutil.rmtree(old_temp, ignore_errors=True)
+            self.xdelta_info.setText(
+                f"Applied {patch.name} successfully. Loaded patched_data.win ({format_bytes(output.stat().st_size)}). "
+                "The clean base is retained for rebuilding a patch."
+            )
+            self.statusBar().showMessage(f"Applied XDelta patch: {patch.name}")
+        except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError) as exc:
+            shutil.rmtree(workdir, ignore_errors=True)
+            QMessageBox.critical(self, "Could not apply XDelta patch", str(exc))
+
+    def export_applied_xdelta_data(self):
+        if not self._xdelta_applied_path or not self._xdelta_applied_path.is_file():
+            QMessageBox.information(self, "No applied patch", "Apply an .xdelta patch first.")
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export patched data.win", "patched_data.win",
+            "GameMaker data files (*.win);;All files (*)"
+        )
+        if not filename:
+            return
+        destination = Path(filename).expanduser()
+        try:
+            if destination.resolve() == self._xdelta_base_path:
+                raise ValueError("The export must not overwrite the clean vanilla base data.win.")
+            shutil.copy2(self._xdelta_applied_path, destination)
+            self.xdelta_target.setText(str(destination))
+            self.xdelta_info.setText(
+                f"Exported {destination.name}. It is now selected as the modified target for patch creation."
+            )
+            self.statusBar().showMessage(f"Exported patched data.win: {destination}")
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Export failed", str(exc))
 
     def _browse_xdelta_file(self, field: QLineEdit):
         filename, _ = QFileDialog.getOpenFileName(
@@ -1355,9 +1476,9 @@ class PizzaModTool(QMainWindow):
     def show_music_browser(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("Music & Soundbank Browser")
-        dialog.resize(620, 480)
+        dialog.resize(760, 560)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel("<b>Music resources in data.win and nearby soundbanks</b>"))
+        layout.addWidget(QLabel("<b>Music resources and FMOD banks near the loaded data.win</b>"))
         listing = QListWidget()
         layout.addWidget(listing, 1)
         found = 0
@@ -1365,38 +1486,60 @@ class PizzaModTool(QMainWindow):
             for name in self.result.sound_entries:
                 listing.addItem(QListWidgetItem(f"[data.win / SOND] {name}"))
                 found += 1
+
             root = self.result.path.parent
-            folders = [root, root / "sound"]
-            audio_exts = {".ogg", ".mp3", ".wav", ".flac", ".opus", ".wem", ".bank", ".bnk", ".m4a", ".mid", ".midi"}
+            audio_exts = {".ogg", ".mp3", ".wav", ".flac", ".opus", ".wem", ".bank",
+                          ".bnk", ".m4a", ".mid", ".midi"}
             seen = set()
-            for folder in folders:
-                if not folder.is_dir():
+            try:
+                bank_paths = find_bank_files(self.result.path)
+            except OSError:
+                bank_paths = []
+            candidates = []
+            # Include other common audio files in the same bounded recursive tree.
+            for folder in (root, root / "sound"):
+                if folder.is_dir():
+                    try:
+                        candidates.extend(
+                            path for path in folder.rglob("*")
+                            if path.is_file() and path.suffix.lower() in audio_exts
+                        )
+                    except OSError:
+                        pass
+            by_path = {str(path.resolve()): path for path in candidates}
+            for path in bank_paths:
+                by_path[str(path.resolve())] = path
+
+            for candidate in sorted(by_path.values(), key=lambda p: str(p).casefold()):
+                resolved = str(candidate.resolve())
+                if resolved in seen:
                     continue
+                seen.add(resolved)
                 try:
-                    candidates = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+                    size = format_bytes(candidate.stat().st_size)
                 except OSError:
-                    continue
-                for candidate in candidates:
-                    if candidate.is_file() and candidate.suffix.lower() in audio_exts and candidate.resolve() not in seen:
-                        seen.add(candidate.resolve())
-                        try:
-                            size = format_bytes(candidate.stat().st_size)
-                        except OSError:
-                            size = "size unavailable"
-                        listing.addItem(QListWidgetItem(f"[{candidate.parent.name or 'game folder'}] {candidate.name} — {size}"))
-                        found += 1
-                        if candidate.suffix.lower() == ".bank":
-                            bank = inspect_fmod_bank(candidate)
-                            if bank["valid"]:
-                                for tag, length, _offset in bank["chunks"]:
-                                    listing.addItem(QListWidgetItem(f"    FMOD {tag}: {format_bytes(length)}"))
-                                for value in bank["strings"][:60]:
-                                    listing.addItem(QListWidgetItem(f"      • {value}"))
-                            elif bank["error"]:
-                                listing.addItem(QListWidgetItem(f"    Bank: {bank['error']}"))
+                    size = "size unavailable"
+                relative = candidate.relative_to(root) if candidate.is_relative_to(root) else candidate
+                listing.addItem(QListWidgetItem(f"[{relative.parent}] {candidate.name} — {size}"))
+                found += 1
+                if candidate.suffix.lower() == ".bank":
+                    bank = inspect_fmod_bank(candidate)
+                    if bank["valid"]:
+                        listing.addItem(QListWidgetItem(f"    FMOD bank metadata — {len(bank['chunks'])} chunks"))
+                        for tag, length, offset in bank["chunks"]:
+                            listing.addItem(QListWidgetItem(
+                                f"      {tag}: {format_bytes(length)} at 0x{offset:X}"
+                            ))
+                        for value in bank["strings"][:100]:
+                            listing.addItem(QListWidgetItem(f"      • {value}"))
+                        for warning in bank.get("warnings", []):
+                            listing.addItem(QListWidgetItem(f"      ! {warning}"))
+                    else:
+                        detail = bank.get("error") or "; ".join(bank.get("warnings", []))
+                        listing.addItem(QListWidgetItem(f"    Bank inspection: {detail or 'unrecognized bank format'}"))
         if not found:
             listing.addItem("No named SOND entries or supported audio/soundbank files found.")
-            listing.addItem("Checked the loaded .win file's folder and its sound/ subfolder.")
+            listing.addItem("Searched the data.win directory and its subfolders (including sound/).")
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(dialog.accept)
         layout.addWidget(close_btn)
