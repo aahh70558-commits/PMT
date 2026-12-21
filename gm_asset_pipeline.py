@@ -367,8 +367,18 @@ def detect_game_maker_version(data, chunks):
                     result.gm2022_9 = (
                         0 < block <= 256 * 1024 * 1024
                         and 0 < width <= 16384 and 0 < height <= 16384
-                        and magic in (b"2zoq", b"fioq", b"\\x89PNG", b"DDS ")
+                        and magic in (b"2zoq", b"fioq", bytes((137, 80, 78, 71)), b"DDS ")
                     )
+                    if result.gm2022_9:
+                        result.gm2022_3 = True
+                        result.gm2022_5 = True
+                    elif first + 16 <= len(data):
+                        block23 = _safe_u32(data, first + 8)
+                        blob23 = _safe_u32(data, first + 12)
+                        magic23 = bytes(data[blob23:blob23 + 4]) if blob23 + 4 <= len(data) else b""
+                        if 0 < block23 <= 256 * 1024 * 1024 and magic23 in (b"2zoq", b"fioq", bytes((137, 80, 78, 71)), b"DDS "):
+                            result.gm2022_3 = True
+                            result.gm2022_5 = True
         except (ValueError, struct.error):
             pass
     if result.gm2022_9:
@@ -465,7 +475,7 @@ def decode_gm_qoi(qoi_data, max_pixels=64_000_000):
 
 def decode_texture_blob(blob, gm2022_5=True):
     """Decode PNG, GameMaker QOI, and BZip2+QOI TXTR blobs."""
-    if blob.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
+    if blob.startswith(bytes((137, 80, 78, 71, 13, 10, 26, 10))):
         # PNG chunk walking bounds the image; Qt handles pixel decoding.
         pos = 8
         while pos + 12 <= len(blob):
