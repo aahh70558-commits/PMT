@@ -630,10 +630,10 @@ def parse_sprite_resources(data, sprt_chunk, tpag_items):
                 cursor += 4
                 frames = []
                 for frame_index in range(frame_count):
-                    tex_entry = _safe_u32(data, cursor + frame_index * 4)
-                    if not tex_entry or tex_entry + 4 > len(data):
+                    # SPRT's simple frame list stores direct pointers to TPAG records.
+                    tpag_ptr = _safe_u32(data, cursor + frame_index * 4)
+                    if not tpag_ptr or tpag_ptr + 22 > len(data):
                         continue
-                    tpag_ptr = _safe_u32(data, tex_entry)
                     item = tpag_by_offset.get(tpag_ptr)
                     if item is None:
                         continue
