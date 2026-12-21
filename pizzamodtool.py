@@ -638,7 +638,7 @@ class DraggableObjectItem(QGraphicsRectItem):
 
 
 class TextureDecodeSignals(QObject):
-    completed = Signal(int, object, str, str)
+    completed = Signal(object, int, object, str, str)
 
 
 class TextureDecodeWorker(QRunnable):
@@ -668,9 +668,9 @@ class TextureDecodeWorker(QRunnable):
                 image = QImage()
             if image.isNull():
                 raise ValueError(f"{fmt} texture identified, but this renderer cannot decode it")
-            self.signals.completed.emit(self.page_index, image, fmt, "")
+            self.signals.completed.emit(self, self.page_index, image, fmt, "")
         except Exception as exc:
-            self.signals.completed.emit(self.page_index, QImage(), "", str(exc))
+            self.signals.completed.emit(self, self.page_index, QImage(), "", str(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -1265,8 +1265,6 @@ class PizzaModTool(QMainWindow):
                 for inst in self.current_room.instances
             ):
                 return
-            if not self._texture_jobs and any(inst.sprite_name for inst in self.current_room.instances):
-                QTimer.singleShot(0, self.refresh_room_canvas)
 
     def on_instance_selected(self, inst: RoomInstance):
         self.inst_inspector_label.setText(
@@ -1467,7 +1465,10 @@ class PizzaModTool(QMainWindow):
         self._texture_jobs[page_index] = worker
         QThreadPool.globalInstance().start(worker)
 
-    def _on_texture_page_decoded(self, page_index, image, fmt, error):
+    def _on_texture_page_decoded(self, worker, page_index, image, fmt, error):
+        # Ignore late results from a previous data.win after the user opens another file.
+        if self._texture_jobs.get(page_index) is not worker:
+            return
         self._texture_jobs.pop(page_index, None)
         if not self.result or not (0 <= page_index < len(self.result.texture_pages)):
             return
