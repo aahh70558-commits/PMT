@@ -20,12 +20,6 @@ class ChunkEdit:
     payload: bytes
     old_size: int
     new_size: int
-    # Bytes inserted (+) or removed (-) before each original payload offset.
-    # This maps offsets in the original payload to their new positions.
-    def relocate_offset(self, old_offset: int) -> int:
-        if not 0 <= old_offset <= self.old_size:
-            raise SerializationError("Offset is outside the original chunk")
-        return old_offset if self.new_size == self.old_size else old_offset
 
 
 def _u32(value: int) -> bytes:
@@ -142,19 +136,22 @@ def serialize_room_instance_tables(
     refer to the progressively rebuilt room payload, so callers should apply
     tables in descending offset order when multiple tables can shift.
     """
-    edit = rebuild_pointer_table(
-        room_payload,
-        count_offset=instance_pointer_count_offset,
-        entries_offset=instance_pointer_entries_offset,
-        pointers=instance_pointers,
+    tables = [
+        (instance_pointer_count_offset, instance_pointer_entries_offset, list(instance_pointers))
+    ]
+    tables.extend(
+        (count_offset, entries_offset, list(ids))
+        for count_offset, entries_offset, ids in layer_id_tables
     )
-    current = edit.payload
-    for count_offset, entries_offset, ids in sorted(
-        layer_id_tables, key=lambda item: item[0], reverse=True
+    # Rebuild from highest offset to lowest so edits at later locations never
+    # invalidate the original offsets of tables still waiting to be processed.
+    current = room_payload
+    for count_offset, entries_offset, values in sorted(
+        tables, key=lambda item: item[0], reverse=True
     ):
         current = rebuild_pointer_table(
             current, count_offset=count_offset, entries_offset=entries_offset,
-            pointers=ids,
+            pointers=values,
         ).payload
     return ChunkEdit(current, len(room_payload), len(current))
 
@@ -182,7 +179,7 @@ def serialize_compiled_code(
 
 
 def serialize_resource_record(
-    resource_payload: bytes, *, pointer_offset: int, new_record_offset: int,
+    resource_payload: bytes, *, pointer_offset: int,
     encoded_record: bytes, alignment: int = 4
 ) -> ChunkEdit:
     """SPRT/OBJT record replacement primitive with an appended aligned record."""
