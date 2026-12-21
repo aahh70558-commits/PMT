@@ -690,14 +690,16 @@ def parse_room_layers(data, room_chunk, object_resources, version):
             room_ptr = _safe_u32(data, start + 4 + room_index * 4)
             room_warnings = []
             try:
-                if room_ptr + 90 > len(data): raise ValueError("room header is truncated")
+                if room_ptr + 96 > len(data): raise ValueError("room header is truncated")
                 name = _read_gm_string(data, _safe_u32(data, room_ptr)) or f"room_{room_index}"
                 width, height = struct.unpack_from("<II", data, room_ptr + 8)
                 if not (1 <= width <= 100_000 and 1 <= height <= 100_000):
                     raise ValueError("room dimensions are outside safe bounds")
                 flags = _safe_u32(data, room_ptr + 30)
-                game_objects_ptr = _safe_u32(data, room_ptr + 42)
-                layers_ptr = _safe_u32(data, room_ptr + 79) if version.gms2 else 0
+                # UMT's room serializer places the four legacy list pointers after a 40-byte fixed header.
+                game_objects_ptr = _safe_u32(data, room_ptr + 48)
+                # The world/physics block is 32 bytes including alignment before GMS2 layer pointers.
+                layers_ptr = _safe_u32(data, room_ptr + 88) if version.gms2 else 0
                 game_object_ptrs = _pointer_list(data, game_objects_ptr)
                 instances_by_id = {}
                 instances = []
