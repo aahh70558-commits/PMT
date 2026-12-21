@@ -132,9 +132,8 @@ def inspect_fmod_bank(path: Path, max_strings: int = MAX_BANK_STRINGS) -> BankRe
 def parse_tpag_items(data: bytes | mmap.mmap, chunk_offset: int, chunk_size: int) -> tuple[list[TexturePageItem], list[str]]:
     """Parse GameMaker TPAG's pointer table and 22-byte texture-page records.
 
-    Each record contains eleven uint16 values:
-    source x/y/width/height, target x/y/width/height, bounding width/height,
-    and texture-page ID. Pointers in the file are absolute offsets.
+    Each record is 22 bytes: ten uint16 atlas fields followed by a signed
+    int16 texture-page ID. Pointers in the file are absolute offsets.
     """
     warnings: list[str] = []
     items: list[TexturePageItem] = []
