@@ -7,7 +7,8 @@ A lightweight tool for inspecting, exploring, and modifying Pizza Tower game fil
 PMT now has a shared `gm_asset_pipeline.py` module for bounded asset inspection:
 
 - FMOD `.bank` inspection uses a memory map rather than reading the entire bank into a second in-memory copy.
-- The `TPAG` pointer list is parsed into atlas rectangle metadata (source rectangle, target size, bounding size, and texture-page ID), with bounds checks and warnings.
+- The `TPAG` pointer list is parsed as 22-byte records containing source position/size, target position/size, bounding size, and texture-page ID, with bounds checks and warnings.
+- TPAG regression tests cover valid records, invalid pointers, and impossible pointer counts (`python -m unittest discover -s tests`).
 - Compiled GML payloads have a reusable byte/word inspection formatter. This is **not** presented as reconstructed GML source.
 - Nearby bank discovery is limited to the folder containing the selected `.win` file and its direct `sound/` child.
 
