@@ -350,7 +350,7 @@ def detect_game_maker_version(data, chunks):
     result.gms2 = result.major >= 2 or any(k in chunks for k in ("SEQN", "TGIN", "FEDS"))
     # Chunk markers are authoritative lower bounds for these structural changes.
     result.gm2022_1 = any(k in chunks for k in ("FEAT", "PSEM", "UILR"))
-    result.gms2_2_2_302 = any(k in chunks for k in ("SEQN", "FEDS", "TGIN", "FEAT", "PSEM", "UILR"))
+    result.gms2_2_2_302 = any(k in chunks for k in ("SEQN", "FEDS", "FEAT", "PSEM", "UILR"))
     result.gm2024_13 = "UILR" in chunks
     result.gm2022_3 = False
     result.gm2022_5 = False
