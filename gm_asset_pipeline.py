@@ -733,15 +733,16 @@ def parse_room_layers(data, room_chunk, object_resources, version):
                 layer_ptrs = _pointer_list(data, layers_ptr) if layers_ptr else []
                 for layer_ptr in layer_ptrs:
                     try:
-                        if layer_ptr + 29 > len(data): continue
+                        if layer_ptr + 36 > len(data): continue
                         layer_name = _read_gm_string(data, _safe_u32(data, layer_ptr)) or "<unnamed layer>"
                         layer_id = _safe_u32(data, layer_ptr + 4)
                         layer_type = _safe_u32(data, layer_ptr + 8)
                         depth = _safe_i32(data, layer_ptr + 12)
-                        cursor = layer_ptr + 29
+                        # Four floats plus the four-byte IsVisible field make a 36-byte base header.
+                        cursor = layer_ptr + 36
                         if version.gm2022_1:
-                            cursor += 1  # EffectEnabled
-                            cursor += 4  # EffectType string pointer
+                            cursor += 4  # EffectEnabled is serialized as a 32-bit bool.
+                            cursor += 4  # EffectType string pointer.
                             effect_count = _safe_u32(data, cursor)
                             if effect_count > 4096 or cursor + 4 + effect_count * 12 > len(data):
                                 raise ValueError("layer effect-property list is invalid")
