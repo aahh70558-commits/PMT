@@ -25,7 +25,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QRectF, QPointF
 from PySide6.QtGui import (
-    QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap, QBrush,
+    QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap, QBrush, QTransform,
     QSyntaxHighlighter, QTextCharFormat
 )
 from gm_asset_pipeline import (
@@ -569,6 +569,9 @@ class DraggableObjectItem(QGraphicsRectItem):
             self.setRect(0, 0, sprite_pixmap.width(), sprite_pixmap.height())
             self.setBrush(QBrush(sprite_pixmap))
             self.setPen(QPen(Qt.PenStyle.NoPen))
+        self.setTransformOriginPoint(self.origin_x, self.origin_y)
+        self.setTransform(QTransform.fromScale(instance.scale_x, instance.scale_y))
+        self.setRotation(instance.rotation)
         self.setPos(instance.x - self.origin_x, instance.y - self.origin_y)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
