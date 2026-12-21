@@ -6,7 +6,7 @@ from gm_asset_pipeline import (
     parse_tpag_items, decode_gm_qoi, disassemble_gml_bytecode, detect_game_maker_version,
     parse_sprite_resources, parse_texture_pages, parse_object_resources, parse_room_layers,
     TexturePageItem, SpriteResource, ObjectResource, GameMakerVersion, decode_texture_blob,
-    find_bank_files
+    find_bank_files, write_room_instance_positions
 )
 
 
@@ -51,6 +51,47 @@ class BankDiscoveryTests(unittest.TestCase):
             deep.mkdir(parents=True)
             (deep / "too_deep.bank").write_bytes(b"bank")
             self.assertEqual(find_bank_files(game_file, max_depth=3), [])
+
+
+class DataWinWritebackTests(unittest.TestCase):
+    def test_writes_existing_instance_positions_and_preserves_other_bytes(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "base.win"
+            output = root / "edited.win"
+            blob = bytearray(128)
+            blob[:4] = b"FORM"
+            struct.pack_into("<ii", blob, 64, 10, 20)
+            source.write_bytes(blob)
+            count = write_room_instance_positions(
+                source, output, [(64, -100, 250)], {64}
+            )
+            saved = output.read_bytes()
+            self.assertEqual(count, 1)
+            self.assertEqual(struct.unpack_from("<ii", saved, 64), (-100, 250))
+            self.assertEqual(saved[:64], bytes(blob[:64]))
+            self.assertEqual(source.read_bytes(), bytes(blob))
+
+    def test_rejects_added_or_deleted_instances(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "base.win"
+            source.write_bytes(b"FORM" + bytes(100))
+            with self.assertRaisesRegex(ValueError, "only supports moving existing"):
+                write_room_instance_positions(source, root / "out.win", [], {16})
+
+    def test_refuses_to_overwrite_source(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "base.win"
+            source.write_bytes(b"FORM" + bytes(100))
+            with self.assertRaisesRegex(ValueError, "must not overwrite"):
+                write_room_instance_positions(source, source, [], set())
 
 
 class TpagParserTests(unittest.TestCase):
