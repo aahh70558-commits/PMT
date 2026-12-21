@@ -71,6 +71,7 @@ class RoomInstance:
     sprite_name: str = ""
     image_index: int = 0
     rotation: float = 0.0
+    nonexistent: bool = False
 
 
 @dataclass
@@ -432,7 +433,8 @@ def scan_data_win(path: Path) -> ScanResult:
                             object_name=item["object_name"], x=item["x"], y=item["y"],
                             scale_x=item.get("scale_x", 1.0), scale_y=item.get("scale_y", 1.0),
                             sprite_name=item.get("sprite_name", ""),
-                            image_index=item.get("image_index", 0), rotation=item.get("rotation", 0.0)
+                            image_index=item.get("image_index", 0), rotation=item.get("rotation", 0.0),
+                            nonexistent=item.get("nonexistent", False)
                         ) for item in room.instances
                     ],
                     layers=[layer.name for layer in room.layers]
