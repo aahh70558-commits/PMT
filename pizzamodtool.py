@@ -1496,16 +1496,18 @@ class PizzaModTool(QMainWindow):
             except OSError:
                 bank_paths = []
             candidates = []
-            # Include other common audio files in the same bounded recursive tree.
+            # Keep loose audio discovery shallow; the dedicated bank finder handles
+            # nested .bank files with explicit depth/file-count limits.
             for folder in (root, root / "sound"):
-                if folder.is_dir():
-                    try:
-                        candidates.extend(
-                            path for path in folder.rglob("*")
-                            if path.is_file() and path.suffix.lower() in audio_exts
-                        )
-                    except OSError:
-                        pass
+                if not folder.is_dir():
+                    continue
+                try:
+                    candidates.extend(
+                        path for path in folder.iterdir()
+                        if path.is_file() and path.suffix.lower() in audio_exts
+                    )
+                except OSError:
+                    pass
             by_path = {str(path.resolve()): path for path in candidates}
             for path in bank_paths:
                 by_path[str(path.resolve())] = path
