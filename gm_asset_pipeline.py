@@ -501,7 +501,10 @@ def decode_texture_blob(blob, gm2022_5=True):
             raise ValueError("Truncated BZip2+QOI header")
         w, h = struct.unpack_from("<HH", blob, 4)
         # 2022.5+ stores the expected decompressed QOI size in the 12-byte header.
+        expected_size = _safe_u32(blob, 8) if gm2022_5 else 0
         payload = bz2.decompress(blob[12:] if gm2022_5 else blob[8:])
+        if expected_size and len(payload) != expected_size:
+            raise ValueError("BZip2+QOI decompressed length does not match its header")
         if w <= 0 or h <= 0 or w * h > 64_000_000:
             raise ValueError(f"Unsafe BZip2+QOI dimensions {w}x{h}")
         if payload[:4] != b"fioq":
