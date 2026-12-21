@@ -10,7 +10,7 @@ PMT now has a shared `gm_asset_pipeline.py` module for bounded asset inspection:
 - The `TPAG` pointer list is parsed as 22-byte records containing source position/size, target position/size, bounding size, and texture-page ID, with bounds checks and warnings.
 - TPAG regression tests cover valid records, invalid pointers, and impossible pointer counts (`python -m unittest discover -s tests`).
 - Compiled GML payloads have a reusable byte/word inspection formatter. This is **not** presented as reconstructed GML source.
-- Nearby bank discovery is limited to the folder containing the selected `.win` file and its direct `sound/` child.
+- FMOD `.bank` discovery searches nested folders beside `data.win`, with depth and file-count limits.
 
 ### Current limitations
 
@@ -24,10 +24,22 @@ into .xdelta**. Patch generation invokes the external `xdelta3` command-line
 program (`xdelta3 -e -s original modified patch.xdelta`); install it separately
 and make sure it is available on `PATH`.
 
-The patch tab compares two files. It does not yet serialize unsaved room/object
-editor changes into a modified `data.win`, so those changes must first exist in
-the selected modified file. To apply a patch, use
-`xdelta3 -d -s original patch.xdelta reconstructed.data.win`.
+PMT can apply an existing patch from the clean base file, load the reconstructed
+`data.win`, and export the patched file. The File menu also provides
+**Save Edited data.win As…**. The current guarded writer serializes position
+changes (X/Y) for existing parsed GMS2 room instances and preserves all other
+bytes. It refuses to overwrite the source file and refuses to save when room
+instances have been added or deleted, because those operations require rebuilding
+the version-specific room pointer and layer-ID arrays. The saved file is
+automatically selected as the modified input for XDelta export.
+
+This is real binary writeback for the supported room-position operation, not a
+complete GameMaker serializer. Scale/rotation edits, adding/deleting instances,
+sprite/object resource reassignment, texture replacement, and GML source editing
+are not serialized yet. The CODE view is bytecode disassembly, not reconstructed
+GML source, so editing that text cannot be compiled back into CODE. Unsupported
+edits are deliberately rejected rather than silently producing a potentially
+corrupt game file.
 
 
 ## Resource parsing and previews
