@@ -236,7 +236,8 @@ def parse_code_details(mm: mmap.mmap, chunk: Chunk, bytecode_version: int = 17) 
         return details
     for index in range(count):
         entry = struct.unpack_from("<I", mm, chunk.data_offset + 4 + index * 4)[0]
-        if not entry or entry + 16 > len(mm):
+        minimum_header = 8 if bytecode_version <= 14 else 16
+        if not entry or entry + minimum_header > len(mm):
             continue
         name_ptr = struct.unpack_from("<I", mm, entry)[0]
         name = read_gm_string(mm, name_ptr) or f'<code_{index}>'
