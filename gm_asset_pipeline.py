@@ -689,11 +689,22 @@ def parse_room_layers(data, room_chunk, object_resources, version):
         if count > MAX_POINTERS or start + 4 + count * 4 > start + size:
             return rooms, ["ROOM pointer table is invalid."]
         object_names = [o.name for o in object_resources]
+        if not version.gms2:
+            for room_index in range(count):
+                room_ptr = _safe_u32(data, start + 4 + room_index * 4)
+                try:
+                    name = _read_gm_string(data, _safe_u32(data, room_ptr)) or f"room_{room_index}"
+                    width, height = struct.unpack_from("<II", data, room_ptr + 8)
+                    rooms.append(ParsedRoom(room_index, name, room_ptr, width, height, [], [],
+                                            ["GMS1 room instance layout is not decoded by this GMS2 layer parser."]))
+                except Exception as exc:
+                    warnings.append(f"ROOM room {room_index}: {exc}")
+            return rooms, warnings
         for room_index in range(count):
             room_ptr = _safe_u32(data, start + 4 + room_index * 4)
             room_warnings = []
             try:
-                if room_ptr + (100 if version.gm2024_13 else 96) > len(data): raise ValueError("room header is truncated")
+                if room_ptr + (96 if version.gm2024_13 else 92) > len(data): raise ValueError("room header is truncated")
                 name = _read_gm_string(data, _safe_u32(data, room_ptr)) or f"room_{room_index}"
                 width, height = struct.unpack_from("<II", data, room_ptr + 8)
                 if not (1 <= width <= 100_000 and 1 <= height <= 100_000):
