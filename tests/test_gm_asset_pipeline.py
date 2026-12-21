@@ -2,7 +2,9 @@ import struct
 import unittest
 
 from gm_asset_pipeline import (
-    parse_tpag_items, decode_gm_qoi, disassemble_gml_bytecode, detect_game_maker_version
+    parse_tpag_items, decode_gm_qoi, disassemble_gml_bytecode, detect_game_maker_version,
+    parse_sprite_resources, parse_texture_pages, parse_object_resources, parse_room_layers,
+    TexturePageItem, SpriteResource, ObjectResource, GameMakerVersion
 )
 
 
@@ -89,6 +91,97 @@ class GameMakerDecoderTests(unittest.TestCase):
         self.assertTrue(version.gms2)
         self.assertIn("2.3.6", version.label)
 
+
+
+def write_gm_string(data, address, value):
+    encoded = value.encode("utf-8")
+    struct.pack_into("<I", data, address - 4, len(encoded))
+    data[address:address + len(encoded)] = encoded
+
+
+class ResourceParserTests(unittest.TestCase):
+    def test_sprite_frame_pointer_resolves_to_tpag_record(self):
+        data = bytearray(4096)
+        chunk_offset, sprite_ptr, name_ptr, tpag_ptr = 100, 500, 2000, 3000
+        struct.pack_into("<II", data, chunk_offset, 1, sprite_ptr)
+        write_gm_string(data, name_ptr, "spr_test")
+        struct.pack_into("<I", data, sprite_ptr, name_ptr)
+        struct.pack_into("<II", data, sprite_ptr + 4, 32, 48)
+        struct.pack_into("<ii", data, sprite_ptr + 48, 3, 7)
+        struct.pack_into("<i", data, sprite_ptr + 56, -1)
+        struct.pack_into("<II", data, sprite_ptr + 60, 3, 0)
+        struct.pack_into("<fI", data, sprite_ptr + 68, 1.0, 0)
+        struct.pack_into("<II", data, sprite_ptr + 76, 0, 0)
+        struct.pack_into("<II", data, sprite_ptr + 84, 1, tpag_ptr)
+        tpag = TexturePageItem(0, 10, 20, 16, 24, 1, 2, 16, 24, 32, 48, 5, tpag_ptr)
+        sprites, warnings = parse_sprite_resources(bytes(data), (chunk_offset, 8), [tpag])
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(sprites), 1)
+        self.assertEqual(sprites[0].name, "spr_test")
+        self.assertEqual((sprites[0].origin_x, sprites[0].origin_y), (3, 7))
+        self.assertEqual(sprites[0].frames[0].texture_page_id, 5)
+
+    def test_object_sprite_resource_id_is_resolved(self):
+        data = bytearray(4096)
+        chunk_offset, object_ptr, name_ptr = 100, 500, 2000
+        struct.pack_into("<II", data, chunk_offset, 1, object_ptr)
+        write_gm_string(data, name_ptr, "obj_test")
+        struct.pack_into("<Ii", data, object_ptr, name_ptr, 0)
+        sprites = [SpriteResource(0, "spr_test", 32, 48, 0, 0)]
+        objects, warnings = parse_object_resources(bytes(data), (chunk_offset, 8), sprites)
+        self.assertEqual(warnings, [])
+        self.assertEqual(objects[0].name, "obj_test")
+        self.assertEqual(objects[0].sprite_name, "spr_test")
+
+    def test_gms2_room_layers_resolve_instance_ids_and_object_sprites(self):
+        data = bytearray(4096)
+        chunk_offset, room_ptr = 100, 500
+        name_ptr, layer_name_ptr = 2000, 2100
+        game_list_ptr, instance_ptr = 800, 900
+        layer_list_ptr, layer_ptr = 1000, 1100
+        struct.pack_into("<II", data, chunk_offset, 1, room_ptr)
+        write_gm_string(data, name_ptr, "room_test")
+        write_gm_string(data, layer_name_ptr, "Instances")
+        struct.pack_into("<I", data, room_ptr, name_ptr)
+        struct.pack_into("<II", data, room_ptr + 8, 640, 360)
+        struct.pack_into("<I", data, room_ptr + 48, game_list_ptr)
+        struct.pack_into("<I", data, room_ptr + 88, layer_list_ptr)
+        struct.pack_into("<II", data, game_list_ptr, 1, instance_ptr)
+        struct.pack_into("<II", data, layer_list_ptr, 1, layer_ptr)
+        # GMS2 instance record, including ImageSpeed/ImageIndex and pre-create code.
+        struct.pack_into("<iiIIi", data, instance_ptr, 24, 48, 0, 100000, -1)
+        struct.pack_into("<ffffI", data, instance_ptr + 20, 1.0, 1.0, 1.0, 0.0, 0xFFFFFFFF)
+        struct.pack_into("<I", data, instance_ptr + 40, 0)
+        struct.pack_into("<i", data, instance_ptr + 44, -1)
+        # Layer header: name, ID, type, depth, four floats, visible, effects, then IDs.
+        struct.pack_into("<I", data, layer_ptr, layer_name_ptr)
+        struct.pack_into("<IIi", data, layer_ptr + 4, 7, 2, 0)
+        struct.pack_into("<4fI", data, layer_ptr + 16, 0.0, 0.0, 0.0, 0.0, 1)
+        struct.pack_into("<III", data, layer_ptr + 36, 1, 0, 0)  # effect enabled, type pointer, property count
+        struct.pack_into("<II", data, layer_ptr + 48, 1, 100000)
+        objects = [ObjectResource(0, "obj_test", 0, "spr_test")]
+        version = GameMakerVersion(bytecode=17, gms2=True, gm2022_1=True, gm2022_9=True)
+        rooms, warnings = parse_room_layers(bytes(data), (chunk_offset, 8), objects, version)
+        self.assertEqual(warnings, [])
+        self.assertEqual(rooms[0].name, "room_test")
+        self.assertEqual(rooms[0].layers[0].name, "Instances")
+        self.assertEqual(len(rooms[0].instances), 1)
+        self.assertEqual(rooms[0].instances[0]["sprite_name"], "spr_test")
+        self.assertEqual((rooms[0].instances[0]["x"], rooms[0].instances[0]["y"]), (24, 48))
+
+    def test_texture_page_metadata_is_parsed_without_eager_decode(self):
+        data = bytearray(1024)
+        chunk_offset, record_ptr, blob_ptr = 100, 500, 700
+        struct.pack_into("<II", data, chunk_offset, 1, record_ptr)
+        struct.pack_into("<6I", data, record_ptr, 1, 0, 12, 1, 1, 0)
+        struct.pack_into("<I", data, record_ptr + 24, blob_ptr)
+        data[blob_ptr:blob_ptr + 12] = b"2zoq" + struct.pack("<HHI", 1, 1, 4)
+        version = GameMakerVersion(gm2022_9=True, gm2022_5=True, gm2022_3=True)
+        pages, warnings = parse_texture_pages(bytes(data), (chunk_offset, 8), version)
+        self.assertEqual(warnings, [])
+        self.assertEqual((pages[0].width, pages[0].height), (1, 1))
+        self.assertEqual(pages[0].format, "BZ2+QOI")
+        self.assertIsNone(pages[0].bgra)
 
 if __name__ == "__main__":
     unittest.main()
