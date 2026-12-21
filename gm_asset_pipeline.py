@@ -426,9 +426,12 @@ def decode_gm_qoi(qoi_data, max_pixels=64_000_000):
                 run = (((b1 & 0x1F) << 8) | src[pos]) + 32
                 pos += 1
             elif (b1 & 0xC0) == 0x80:
-                r = (r + ((b1 >> 4 & 3) - 2)) & 255
-                g = (g + ((b1 >> 2 & 3) - 2)) & 255
-                b = (b + ((b1 & 3) - 2)) & 255
+                # GameMaker's compact diff uses signed 2-bit deltas (two's complement).
+                def signed2(value):
+                    return value if value < 2 else value - 4
+                r = (r + signed2((b1 >> 4) & 3)) & 255
+                g = (g + signed2((b1 >> 2) & 3)) & 255
+                b = (b + signed2(b1 & 3)) & 255
             elif (b1 & 0xE0) == 0xC0:
                 if pos >= len(src): raise ValueError("Truncated QOI diff16")
                 b2 = src[pos]; pos += 1
