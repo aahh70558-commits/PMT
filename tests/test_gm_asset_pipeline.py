@@ -160,7 +160,7 @@ class ResourceParserTests(unittest.TestCase):
         struct.pack_into("<III", data, layer_ptr + 36, 1, 0, 0)  # effect enabled, type pointer, property count
         struct.pack_into("<II", data, layer_ptr + 48, 1, 100000)
         objects = [ObjectResource(0, "obj_test", 0, "spr_test")]
-        version = GameMakerVersion(bytecode=17, gms2=True, gm2022_1=True, gm2022_9=True)
+        version = GameMakerVersion(bytecode=17, gms2=True, gm2022_1=True, gm2022_9=True, gms2_2_2_302=True)
         rooms, warnings = parse_room_layers(bytes(data), (chunk_offset, 8), objects, version)
         self.assertEqual(warnings, [])
         self.assertEqual(rooms[0].name, "room_test")
