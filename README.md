@@ -54,7 +54,9 @@ vanilla Pizza Tower data file:
 Special SWF/Spine sprite payloads, nonstandard external texture groups, full
 GMS2 asset/tile-layer rendering, and source-level GML reconstruction remain
 outside this parser pass. Room previews draw the first available normal sprite
-frame; unsupported or missing sprite frames fall back to the placeholder box.
+frame and apply parsed instance position, scale, and rotation. Unsupported or
+missing sprite frames fall back to the placeholder box; unresolved layer IDs
+are preserved as explicit missing-instance placeholders.
 
 ### Parser regression tests
 
