@@ -31,7 +31,7 @@ from PySide6.QtGui import (
 from gm_asset_pipeline import (
     parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared, inspect_compiled_payload,
     detect_game_maker_version, parse_sprite_resources, parse_texture_pages,
-    parse_object_resources, parse_room_layers, disassemble_gml_bytecode
+    parse_object_resources, parse_room_layers, disassemble_gml_bytecode, decode_texture_blob
 )
 
 from PySide6.QtWidgets import (
@@ -642,6 +642,8 @@ class PizzaModTool(QMainWindow):
         self.current_room: RoomInfo | None = None
         self.sprite_pixmaps: dict[str, QPixmap] = {}
         self.sprite_origins: dict[str, tuple[int, int]] = {}
+        self.sprite_resource_by_name = {}
+        self.page_images: dict[int, QImage] = {}
         self._next_instance_id = 100000
 
         self._build_ui()
@@ -1158,7 +1160,7 @@ class PizzaModTool(QMainWindow):
 
         # Draw real sprite frames where object-to-sprite links and TXTR pages decoded.
         for inst in room.instances:
-            sprite = self.sprite_pixmaps.get(inst.sprite_name)
+            sprite = self._get_sprite_pixmap(inst.sprite_name)
             origin = self.sprite_origins.get(inst.sprite_name, (0, 0))
             box = DraggableObjectItem(
                 inst, grid_size=grid, on_select=self.on_instance_selected,
@@ -1345,10 +1347,70 @@ class PizzaModTool(QMainWindow):
         if not self.result:
             return
         query = self.sprite_search.text().strip().lower()
-        for sprite in self.result.sprite_resources:
+        for index, sprite in enumerate(self.result.sprite_resources):
             name = sprite.name
             if not query or query in name.lower():
-                self.sprite_list.addItem(name)
+                item = QListWidgetItem(name)
+                item.setData(Qt.ItemDataRole.UserRole, index)
+                self.sprite_list.addItem(item)
+
+    def _get_texture_page_image(self, page_index: int):
+        if not self.result or page_index < 0 or page_index >= len(self.result.texture_pages):
+            return None
+        if page_index in self.page_images:
+            return self.page_images[page_index]
+        page = self.result.texture_pages[page_index]
+        try:
+            with self.result.path.open("rb") as handle:
+                handle.seek(page.file_offset)
+                blob = handle.read(page.block_size)
+            if len(blob) != page.block_size:
+                raise OSError("texture block was truncated")
+            fmt, width, height, bgra, png = decode_texture_blob(
+                blob, bool(self.result.game_version and self.result.game_version.gm2022_5)
+            )
+            if bgra is not None:
+                image = QImage(bgra, width, height, width * 4, QImage.Format.Format_ARGB32).copy()
+            elif png is not None:
+                image = QImage.fromData(png, "PNG")
+            else:
+                image = QImage()
+            if image.isNull():
+                page.warning = f"{fmt} texture identified, but this renderer cannot decode it."
+                return None
+            page.width, page.height, page.format = image.width(), image.height(), fmt
+            self.page_images[page_index] = image.copy()
+            return self.page_images[page_index]
+        except Exception as exc:
+            page.warning = str(exc)
+            return None
+
+    def _get_sprite_pixmap(self, sprite_name: str):
+        if not self.result or not sprite_name:
+            return None
+        if sprite_name in self.sprite_pixmaps:
+            return self.sprite_pixmaps[sprite_name]
+        sprite = self.sprite_resource_by_name.get(sprite_name)
+        if sprite is None or not sprite.frames:
+            return None
+        frame = sprite.frames[0]
+        page_image = self._get_texture_page_image(frame.texture_page_id)
+        if page_image is None:
+            return None
+        bw, bh = max(1, frame.bounding_width), max(1, frame.bounding_height)
+        canvas = QImage(bw, bh, QImage.Format.Format_ARGB32)
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        painter.drawImage(
+            QRectF(frame.target_x, frame.target_y, frame.target_width, frame.target_height),
+            page_image,
+            QRectF(frame.source_x, frame.source_y, frame.source_width, frame.source_height)
+        )
+        painter.end()
+        pixmap = QPixmap.fromImage(canvas)
+        self.sprite_pixmaps[sprite_name] = pixmap
+        self.sprite_origins[sprite_name] = (sprite.origin_x, sprite.origin_y)
+        return pixmap
 
     def on_texture_selected(self, row: int):
         if not self.result or row < 0:
@@ -1358,13 +1420,9 @@ class PizzaModTool(QMainWindow):
             if row >= len(self.result.texture_pages):
                 return
             page = self.result.texture_pages[row]
-            image = None
-            if page.bgra is not None and page.width > 0 and page.height > 0:
-                image = QImage(page.bgra, page.width, page.height, page.width * 4, QImage.Format.Format_ARGB32).copy()
-            elif page.png:
-                image = QImage.fromData(page.png, "PNG")
-            if image is None or image.isNull():
-                self.texture_meta_label.setText(f"<b>TXTR Page #{page.index}</b> — {page.warning or 'Not renderable'}")
+            image = self._get_texture_page_image(row)
+            if image is None:
+                self.texture_meta_label.setText(f"<b>TXTR Page #{page.index}</b> — {page.warning or 'Unsupported texture format'}")
                 return
             pixmap = QPixmap.fromImage(image)
             self.texture_scene.addPixmap(pixmap)
@@ -1397,44 +1455,25 @@ class PizzaModTool(QMainWindow):
         )
 
     def _build_sprite_preview_pixmaps(self):
+        # Decoding is intentionally lazy: only pages used by a selected sprite/room are decoded.
         self.sprite_pixmaps.clear()
         self.sprite_origins.clear()
-        if not self.result:
-            return
-        page_images = {}
-        for page in self.result.texture_pages:
-            if page.bgra is not None and page.width > 0 and page.height > 0:
-                page_images[page.index] = QImage(
-                    page.bgra, page.width, page.height, page.width * 4,
-                    QImage.Format.Format_ARGB32
-                ).copy()
-            elif page.png:
-                page_images[page.index] = QImage.fromData(page.png, "PNG")
-        for sprite in self.result.sprite_resources:
-            self.sprite_origins[sprite.name] = (sprite.origin_x, sprite.origin_y)
-            if not sprite.frames:
-                continue
-            frame = sprite.frames[0]
-            page_image = page_images.get(frame.texture_page_id)
-            if page_image is None or page_image.isNull():
-                continue
-            bw, bh = max(1, frame.bounding_width), max(1, frame.bounding_height)
-            canvas = QImage(bw, bh, QImage.Format.Format_ARGB32)
-            canvas.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(canvas)
-            painter.drawImage(
-                QRectF(frame.target_x, frame.target_y, frame.target_width, frame.target_height),
-                page_image,
-                QRectF(frame.source_x, frame.source_y, frame.source_width, frame.source_height)
-            )
-            painter.end()
-            self.sprite_pixmaps[sprite.name] = QPixmap.fromImage(canvas)
+        self.page_images.clear()
+        self.sprite_resource_by_name = {
+            sprite.name: sprite for sprite in self.result.sprite_resources
+        } if self.result else {}
 
     def on_sprite_selected(self, row: int):
-        if not self.result or row < 0 or row >= len(self.result.sprite_resources):
+        if not self.result or row < 0:
             return
-        sprite = self.result.sprite_resources[row]
-        pixmap = self.sprite_pixmaps.get(sprite.name)
+        item = self.sprite_list.item(row)
+        if item is None:
+            return
+        sprite_index = item.data(Qt.ItemDataRole.UserRole)
+        if sprite_index is None or not (0 <= sprite_index < len(self.result.sprite_resources)):
+            return
+        sprite = self.result.sprite_resources[sprite_index]
+        pixmap = self._get_sprite_pixmap(sprite.name)
         self.texture_scene.clear()
         if pixmap is not None:
             self.texture_scene.addPixmap(pixmap)
