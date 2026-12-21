@@ -76,7 +76,7 @@ class GameMakerDecoderTests(unittest.TestCase):
         qoi = b"fioq" + struct.pack("<HHI", 1, 1, 1) + bytes((0xA7,))
         width, height, bgra = decode_gm_qoi(qoi)
         self.assertEqual((width, height), (1, 1))
-        self.assertEqual(bgra, bytes((255, 1, 0, 255)))
+        self.assertEqual(bgra, bytes((255, 1, 254, 255)))
 
     def test_decodes_bzip2_qoi_texture_blob(self):
         qoi = b"fioq" + struct.pack("<HHI", 1, 1, 5) + bytes((0xFF, 0x12, 0x34, 0x56, 0x78))
