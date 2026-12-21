@@ -229,7 +229,7 @@ def inspect_fmod_bank(path: Path, max_strings: int = 200) -> dict:
 def parse_code_details(mm: mmap.mmap, chunk: Chunk, bytecode_version: int = 17) -> dict[str, dict]:
     """Resolve CODE payloads using the inline legacy or relative-address 15+ layout."""
     details = {}
-    if chunk.size < 4:
+    if chunk.size < 4 or bytecode_version <= 0:
         return details
     count = min(struct.unpack_from("<I", mm, chunk.data_offset)[0], 50000)
     if 4 + count * 4 > chunk.size:
