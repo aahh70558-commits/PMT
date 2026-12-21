@@ -796,8 +796,21 @@ def parse_room_layers(data, room_chunk, object_resources, version):
                     ordered = []
                     for layer in layers:
                         for instance_id in layer.instance_ids:
-                            if instance_id in instances_by_id and instance_id not in seen:
-                                ordered.append(instances_by_id[instance_id]); seen.add(instance_id)
+                            if instance_id in seen:
+                                continue
+                            if instance_id in instances_by_id:
+                                ordered.append(instances_by_id[instance_id])
+                            else:
+                                # UMT preserves unresolved layer IDs as explicit nonexistent instances.
+                                ordered.append({
+                                    "id": instance_id, "object_index": -1,
+                                    "object_name": f"<missing instance {instance_id}>",
+                                    "sprite_name": "", "x": 0, "y": 0,
+                                    "scale_x": 1.0, "scale_y": 1.0,
+                                    "image_index": 0, "rotation": 0.0,
+                                    "color": 0xFFFFFFFF, "nonexistent": True
+                                })
+                            seen.add(instance_id)
                     ordered.extend(item for item in instances if item["id"] not in seen)
                     instances = ordered
                 rooms.append(ParsedRoom(room_index, name, room_ptr, width, height, instances, layers, room_warnings))
