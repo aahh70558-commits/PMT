@@ -1320,9 +1320,15 @@ class PizzaModTool(QMainWindow):
         instances = []
         for room in self.result.rooms:
             for instance in room.instances:
-                if instance.source_offset is None:
-                    continue
-                instances.append((instance.source_offset, instance.x, instance.y))
+                if instance.source_offset is None and not instance.nonexistent:
+                    QMessageBox.warning(
+                        self, "Cannot serialize this room edit",
+                        "This room contains a newly added or unsupported instance. "
+                        "The current writer only saves position changes for existing parsed instances."
+                    )
+                    return
+                if instance.source_offset is not None:
+                    instances.append((instance.source_offset, instance.x, instance.y))
         try:
             count = write_room_instance_positions(
                 self.result.path, destination, instances,
