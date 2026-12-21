@@ -219,6 +219,8 @@ class GameMakerVersion:
     gm2022_3: bool = False
     gm2022_5: bool = False
     gm2022_9: bool = False
+    gms2_2_2_302: bool = False
+    gm2024_13: bool = False
 
 
 @dataclass
@@ -348,6 +350,8 @@ def detect_game_maker_version(data, chunks):
     result.gms2 = result.major >= 2 or any(k in chunks for k in ("SEQN", "TGIN", "FEDS"))
     # Chunk markers are authoritative lower bounds for these structural changes.
     result.gm2022_1 = any(k in chunks for k in ("FEAT", "PSEM", "UILR"))
+    result.gms2_2_2_302 = any(k in chunks for k in ("SEQN", "FEDS", "TGIN", "FEAT", "PSEM", "UILR"))
+    result.gm2024_13 = "UILR" in chunks
     result.gm2022_3 = False
     result.gm2022_5 = False
     result.gm2022_9 = False
@@ -689,7 +693,7 @@ def parse_room_layers(data, room_chunk, object_resources, version):
             room_ptr = _safe_u32(data, start + 4 + room_index * 4)
             room_warnings = []
             try:
-                if room_ptr + 96 > len(data): raise ValueError("room header is truncated")
+                if room_ptr + (100 if version.gm2024_13 else 96) > len(data): raise ValueError("room header is truncated")
                 name = _read_gm_string(data, _safe_u32(data, room_ptr)) or f"room_{room_index}"
                 width, height = struct.unpack_from("<II", data, room_ptr + 8)
                 if not (1 <= width <= 100_000 and 1 <= height <= 100_000):
@@ -698,7 +702,7 @@ def parse_room_layers(data, room_chunk, object_resources, version):
                 # UMT's room serializer places the four legacy list pointers after a 40-byte fixed header.
                 game_objects_ptr = _safe_u32(data, room_ptr + 48)
                 # The world/physics block is 32 bytes including alignment before GMS2 layer pointers.
-                layers_ptr = _safe_u32(data, room_ptr + 88) if version.gms2 else 0
+                layers_ptr = _safe_u32(data, room_ptr + (92 if version.gm2024_13 else 88)) if version.gms2 else 0
                 game_object_ptrs = _pointer_list(data, game_objects_ptr)
                 instances_by_id = {}
                 instances = []
@@ -712,7 +716,7 @@ def parse_room_layers(data, room_chunk, object_resources, version):
                         scale_x, scale_y = struct.unpack_from("<ff", data, inst_ptr + 20)
                         cursor = inst_ptr + 28
                         image_speed, image_index = 0.0, 0
-                        if version.gm2022_9:
+                        if version.gms2_2_2_302:
                             # The ImageSpeed/ImageIndex pair appeared in 2.2.2.302;
                             # for newer runtimes the fields are present.
                             image_speed = _safe_f32(data, cursor); image_index = _safe_i32(data, cursor + 4); cursor += 8
