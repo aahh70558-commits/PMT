@@ -23,7 +23,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QRectF, QPointF
+from PySide6.QtCore import Qt, QRectF, QPointF, QObject, QRunnable, QThreadPool, Signal, QTimer
 from PySide6.QtGui import (
     QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap, QBrush, QTransform,
     QSyntaxHighlighter, QTextCharFormat
@@ -633,6 +633,47 @@ class DraggableObjectItem(QGraphicsRectItem):
 
 
 # ---------------------------------------------------------------------------
+# Asynchronous texture decoding
+# ---------------------------------------------------------------------------
+
+
+class TextureDecodeSignals(QObject):
+    completed = Signal(int, object, str, str)
+
+
+class TextureDecodeWorker(QRunnable):
+    """Read and decode one TXTR page away from the GUI thread."""
+    def __init__(self, page_index, path, file_offset, block_size, gm2022_5):
+        super().__init__()
+        self.page_index = page_index
+        self.path = path
+        self.file_offset = file_offset
+        self.block_size = block_size
+        self.gm2022_5 = gm2022_5
+        self.signals = TextureDecodeSignals()
+
+    def run(self):
+        try:
+            with self.path.open("rb") as handle:
+                handle.seek(self.file_offset)
+                blob = handle.read(self.block_size)
+            if len(blob) != self.block_size:
+                raise OSError("texture block was truncated")
+            fmt, width, height, bgra, png = decode_texture_blob(blob, self.gm2022_5)
+            if bgra is not None:
+                image = QImage(bgra, width, height, width * 4, QImage.Format.Format_ARGB32).copy()
+            elif png is not None:
+                image = QImage.fromData(png, "PNG")
+            else:
+                image = QImage()
+            if image.isNull():
+                raise ValueError(f"{fmt} texture identified, but this renderer cannot decode it")
+            self.signals.completed.emit(self.page_index, image, fmt, "")
+        except Exception as exc:
+            self.signals.completed.emit(self.page_index, QImage(), "", str(exc))
+
+
+# ---------------------------------------------------------------------------
 # Main Window
 # ---------------------------------------------------------------------------
 
@@ -657,6 +698,12 @@ class PizzaModTool(QMainWindow):
         self.sprite_origins: dict[str, tuple[int, int]] = {}
         self.sprite_resource_by_name = {}
         self.page_images: dict[int, QImage] = {}
+        self._texture_jobs: dict[int, TextureDecodeWorker] = {}
+        self._room_render_queue: list[RoomInstance] = []
+        self._room_render_generation = 0
+        self._room_batch_scheduled = False
+        self._room_batch_size = 64
+        self._selected_sprite_index: int | None = None
         self._next_instance_id = 100000
 
         self._build_ui()
@@ -1057,6 +1104,11 @@ class PizzaModTool(QMainWindow):
             return
 
         self.result = result
+        self.page_images.clear()
+        self.sprite_pixmaps.clear()
+        self.sprite_origins.clear()
+        self._texture_jobs.clear()
+        self._selected_sprite_index = None
         self.path_label.setText(
             f"{path} ({format_bytes(result.file_size)} | "
             f"{len(result.rooms)} Rooms, {len(result.sprites)} Sprites, "
@@ -1150,20 +1202,21 @@ class PizzaModTool(QMainWindow):
         self.refresh_room_canvas()
 
     def refresh_room_canvas(self):
+        self._room_render_generation += 1
+        generation = self._room_render_generation
+        self._room_batch_scheduled = False
+        self._room_render_queue = []
         self.room_scene.clear()
         if not self.current_room:
             return
 
         room = self.current_room
         grid = self.grid_spin.value()
-
-        # Room bounds
         bounds = QGraphicsRectItem(0, 0, room.width, room.height)
         bounds.setPen(QPen(QColor("#FF9900"), 2))
         bounds.setBrush(QColor("#14141A"))
         self.room_scene.addItem(bounds)
 
-        # Draw grid lines
         if self.show_grid_chk.isChecked() and grid >= 8:
             grid_pen = QPen(QColor(255, 255, 255, 18), 1)
             for x in range(0, room.width + 1, grid):
@@ -1171,8 +1224,24 @@ class PizzaModTool(QMainWindow):
             for y in range(0, room.height + 1, grid):
                 self.room_scene.addLine(0, y, room.width, y, grid_pen)
 
-        # Draw real sprite frames where object-to-sprite links and TXTR pages decoded.
-        for inst in room.instances:
+        # Resolve the sprite set before painting; page decoding is requested once
+        # per page and shared by every instance that references it.
+        self._room_render_queue = list(room.instances)
+        self.room_scene.setSceneRect(-64, -64, room.width + 128, room.height + 128)
+        self.room_info_label.setText(
+            f"<b>{room.name}</b> — {room.width}×{room.height}px — "
+            f"{len(room.instances)} object(s), {len(room.layers)} layer(s) — rendering…"
+        )
+        QTimer.singleShot(0, lambda g=generation: self._render_room_batch(g))
+
+    def _render_room_batch(self, generation):
+        if generation != self._room_render_generation or not self.current_room:
+            return
+        self._room_batch_scheduled = True
+        grid = self.grid_spin.value()
+        batch = self._room_render_queue[:self._room_batch_size]
+        del self._room_render_queue[:len(batch)]
+        for inst in batch:
             sprite = self._get_sprite_pixmap(inst.sprite_name)
             origin = self.sprite_origins.get(inst.sprite_name, (0, 0))
             box = DraggableObjectItem(
@@ -1181,11 +1250,23 @@ class PizzaModTool(QMainWindow):
                 sprite_pixmap=sprite, origin_x=origin[0], origin_y=origin[1]
             )
             self.room_scene.addItem(box)
-
-        self.room_scene.setSceneRect(-64, -64, room.width + 128, room.height + 128)
-        self.room_info_label.setText(
-            f"<b>{room.name}</b> — {room.width}×{room.height}px — {len(room.instances)} object(s), {len(room.layers)} layer(s)"
-        )
+        if self._room_render_queue:
+            QTimer.singleShot(0, lambda g=generation: self._render_room_batch(g))
+        else:
+            self._room_batch_scheduled = False
+            self.room_info_label.setText(
+                f"<b>{self.current_room.name}</b> — {self.current_room.width}×{self.current_room.height}px — "
+                f"{len(self.current_room.instances)} object(s), {len(self.current_room.layers)} layer(s)"
+            )
+            # Once every needed page has finished decoding, repaint once with
+            # the real sprite pixmaps instead of leaving temporary placeholders.
+            if not self._texture_jobs and any(
+                inst.sprite_name and self._get_sprite_pixmap(inst.sprite_name) is None
+                for inst in self.current_room.instances
+            ):
+                return
+            if not self._texture_jobs and any(inst.sprite_name for inst in self.current_room.instances):
+                QTimer.singleShot(0, self.refresh_room_canvas)
 
     def on_instance_selected(self, inst: RoomInstance):
         self.inst_inspector_label.setText(
@@ -1370,49 +1451,56 @@ class PizzaModTool(QMainWindow):
     def _get_texture_page_image(self, page_index: int):
         if not self.result or page_index < 0 or page_index >= len(self.result.texture_pages):
             return None
-        if page_index in self.page_images:
-            image = self.page_images.pop(page_index)
-            self.page_images[page_index] = image
-            return image
+        return self.page_images.get(page_index)
+
+    def _request_texture_page_image(self, page_index: int):
+        if (not self.result or page_index < 0 or
+                page_index >= len(self.result.texture_pages) or
+                page_index in self.page_images or page_index in self._texture_jobs):
+            return
         page = self.result.texture_pages[page_index]
-        try:
-            with self.result.path.open("rb") as handle:
-                handle.seek(page.file_offset)
-                blob = handle.read(page.block_size)
-            if len(blob) != page.block_size:
-                raise OSError("texture block was truncated")
-            fmt, width, height, bgra, png = decode_texture_blob(
-                blob, bool(self.result.game_version and self.result.game_version.gm2022_5)
-            )
-            if bgra is not None:
-                image = QImage(bgra, width, height, width * 4, QImage.Format.Format_ARGB32).copy()
-            elif png is not None:
-                image = QImage.fromData(png, "PNG")
-            else:
-                image = QImage()
-            if image.isNull():
-                page.warning = f"{fmt} texture identified, but this renderer cannot decode it."
-                return None
+        worker = TextureDecodeWorker(
+            page_index, self.result.path, page.file_offset, page.block_size,
+            bool(self.result.game_version and self.result.game_version.gm2022_5)
+        )
+        worker.signals.completed.connect(self._on_texture_page_decoded)
+        self._texture_jobs[page_index] = worker
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_texture_page_decoded(self, page_index, image, fmt, error):
+        self._texture_jobs.pop(page_index, None)
+        if not self.result or not (0 <= page_index < len(self.result.texture_pages)):
+            return
+        page = self.result.texture_pages[page_index]
+        if error:
+            page.warning = error
+        elif not image.isNull():
             page.width, page.height, page.format = image.width(), image.height(), fmt
-            self.page_images[page_index] = image.copy()
-            while len(self.page_images) > 6:
-                self.page_images.pop(next(iter(self.page_images)))
-            return self.page_images[page_index]
-        except Exception as exc:
-            page.warning = str(exc)
-            return None
+            # Keep decoded pages for this loaded data.win: repeated sprite and
+            # room previews never decompress the same page again.
+            self.page_images[page_index] = image
+            selected_row = self.texture_list.currentRow() if hasattr(self, "texture_list") else -1
+            if selected_row == page_index:
+                self.on_texture_selected(selected_row)
+            if self._selected_sprite_index is not None:
+                self._render_selected_sprite_preview()
+        if (self.current_room and not self._room_render_queue and
+                not self._room_batch_scheduled and not self._texture_jobs):
+            self.refresh_room_canvas()
 
     def _get_sprite_pixmap(self, sprite_name: str):
         if not self.result or not sprite_name:
             return None
-        if sprite_name in self.sprite_pixmaps:
-            return self.sprite_pixmaps[sprite_name]
         sprite = self.sprite_resource_by_name.get(sprite_name)
         if sprite is None or not sprite.frames:
             return None
+        cache_key = sprite.index
+        if cache_key in self.sprite_pixmaps:
+            return self.sprite_pixmaps[cache_key]
         frame = sprite.frames[0]
         page_image = self._get_texture_page_image(frame.texture_page_id)
         if page_image is None:
+            self._request_texture_page_image(frame.texture_page_id)
             return None
         bw, bh = max(1, frame.bounding_width), max(1, frame.bounding_height)
         canvas = QImage(bw, bh, QImage.Format.Format_ARGB32)
@@ -1425,12 +1513,8 @@ class PizzaModTool(QMainWindow):
         )
         painter.end()
         pixmap = QPixmap.fromImage(canvas)
-        self.sprite_pixmaps[sprite_name] = pixmap
+        self.sprite_pixmaps[cache_key] = pixmap
         self.sprite_origins[sprite_name] = (sprite.origin_x, sprite.origin_y)
-        while len(self.sprite_pixmaps) > 256:
-            oldest = next(iter(self.sprite_pixmaps))
-            self.sprite_pixmaps.pop(oldest, None)
-            self.sprite_origins.pop(oldest, None)
         return pixmap
 
     def on_texture_selected(self, row: int):
@@ -1443,7 +1527,10 @@ class PizzaModTool(QMainWindow):
             page = self.result.texture_pages[row]
             image = self._get_texture_page_image(row)
             if image is None:
-                self.texture_meta_label.setText(f"<b>TXTR Page #{page.index}</b> — {page.warning or 'Unsupported texture format'}")
+                self.texture_meta_label.setText(
+                    f"<b>TXTR Page #{page.index}</b> — {page.warning or 'Decoding in background…'}"
+                )
+                self._request_texture_page_image(row)
                 return
             pixmap = QPixmap.fromImage(image)
             self.texture_scene.addPixmap(pixmap)
@@ -1476,16 +1563,18 @@ class PizzaModTool(QMainWindow):
         )
 
     def _build_sprite_preview_pixmaps(self):
-        # Decoding is intentionally lazy: only pages used by a selected sprite/room are decoded.
+        # Build lookup tables only. TXTR decode and sprite reconstruction are lazy.
         self.sprite_pixmaps.clear()
         self.sprite_origins.clear()
         self.page_images.clear()
+        self._texture_jobs.clear()
         self.sprite_resource_by_name = {
             sprite.name: sprite for sprite in self.result.sprite_resources
         } if self.result else {}
 
     def on_sprite_selected(self, row: int):
         if not self.result or row < 0:
+            self._selected_sprite_index = None
             return
         item = self.sprite_list.item(row)
         if item is None:
@@ -1493,7 +1582,13 @@ class PizzaModTool(QMainWindow):
         sprite_index = item.data(Qt.ItemDataRole.UserRole)
         if sprite_index is None or not (0 <= sprite_index < len(self.result.sprite_resources)):
             return
-        sprite = self.result.sprite_resources[sprite_index]
+        self._selected_sprite_index = sprite_index
+        self._render_selected_sprite_preview()
+
+    def _render_selected_sprite_preview(self):
+        if not self.result or self._selected_sprite_index is None:
+            return
+        sprite = self.result.sprite_resources[self._selected_sprite_index]
         pixmap = self._get_sprite_pixmap(sprite.name)
         self.texture_scene.clear()
         if pixmap is not None:
@@ -1502,6 +1597,10 @@ class PizzaModTool(QMainWindow):
             self.texture_meta_label.setText(
                 f"<b>{sprite.name}</b> — {sprite.width}×{sprite.height}px — "
                 f"{len(sprite.frames)} frame(s), origin ({sprite.origin_x}, {sprite.origin_y})"
+            )
+        elif sprite.frames:
+            self.texture_meta_label.setText(
+                f"<b>{sprite.name}</b> — decoding TXTR page {sprite.frames[0].texture_page_id}…"
             )
         else:
             self.texture_meta_label.setText(
