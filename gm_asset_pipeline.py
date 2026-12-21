@@ -139,8 +139,10 @@ def parse_tpag_items(data: bytes | mmap.mmap, chunk_offset: int, chunk_size: int
     items: list[TexturePageItem] = []
     if chunk_size < 4 or chunk_offset < 0 or chunk_offset + chunk_size > len(data):
         return items, ["TPAG chunk bounds are invalid."]
-    payload_start = chunk_offset + 8
-    payload_end = chunk_offset + 8 + chunk_size
+    # Callers pass the payload offset and payload size (not the 8-byte
+    # outer chunk header), matching the main scanner's chunk descriptor.
+    payload_start = chunk_offset
+    payload_end = chunk_offset + chunk_size
     if payload_end > len(data) or payload_start + 4 > payload_end:
         return items, ["TPAG payload bounds are invalid."]
     count = _u32(data, payload_start)
