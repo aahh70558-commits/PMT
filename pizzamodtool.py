@@ -1351,7 +1351,30 @@ class PizzaModTool(QMainWindow):
                 self.sprite_list.addItem(name)
 
     def on_texture_selected(self, row: int):
-        if not self.result or row < 0 or row >= len(self.result.textures):
+        if not self.result or row < 0:
+            return
+        self.texture_scene.clear()
+        if self.result.texture_pages:
+            if row >= len(self.result.texture_pages):
+                return
+            page = self.result.texture_pages[row]
+            image = None
+            if page.bgra is not None and page.width > 0 and page.height > 0:
+                image = QImage(page.bgra, page.width, page.height, page.width * 4, QImage.Format.Format_ARGB32).copy()
+            elif page.png:
+                image = QImage.fromData(page.png, "PNG")
+            if image is None or image.isNull():
+                self.texture_meta_label.setText(f"<b>TXTR Page #{page.index}</b> — {page.warning or 'Not renderable'}")
+                return
+            pixmap = QPixmap.fromImage(image)
+            self.texture_scene.addPixmap(pixmap)
+            self.texture_scene.setSceneRect(QRectF(pixmap.rect()))
+            self.texture_meta_label.setText(
+                f"<b>TXTR Page #{page.index}</b> — {page.width}×{page.height}px — "
+                f"{page.format} — {format_bytes(page.block_size)} at 0x{page.file_offset:X}"
+            )
+            return
+        if row >= len(self.result.textures):
             return
         tex = self.result.textures[row]
         try:
@@ -1361,13 +1384,10 @@ class PizzaModTool(QMainWindow):
         except OSError as exc:
             self.texture_meta_label.setText(f"Failed to read texture: {exc}")
             return
-
         image = QImage.fromData(png_bytes, "PNG")
         if image.isNull():
-            self.texture_meta_label.setText("Could not decode PNG data for this texture page.")
+            self.texture_meta_label.setText("Could not decode PNG data for this texture.")
             return
-
-        self.texture_scene.clear()
         pixmap = QPixmap.fromImage(image)
         self.texture_scene.addPixmap(pixmap)
         self.texture_scene.setSceneRect(QRectF(pixmap.rect()))
@@ -1376,66 +1396,132 @@ class PizzaModTool(QMainWindow):
             f"({format_bytes(tex.size)}) at offset 0x{tex.file_offset:X}"
         )
 
-    def export_all_textures(self):
-        """Export all validated standalone PNG images found in the data file."""
-        if not self.result or not self.result.textures:
-            QMessageBox.information(
-                self, "No PNGs Found",
-                "No standalone PNG images were detected. Native GameMaker texture "
-                "pages may need TPAG/TXTR decoding first."
-            )
+    def _build_sprite_preview_pixmaps(self):
+        self.sprite_pixmaps.clear()
+        self.sprite_origins.clear()
+        if not self.result:
             return
+        page_images = {}
+        for page in self.result.texture_pages:
+            if page.bgra is not None and page.width > 0 and page.height > 0:
+                page_images[page.index] = QImage(
+                    page.bgra, page.width, page.height, page.width * 4,
+                    QImage.Format.Format_ARGB32
+                ).copy()
+            elif page.png:
+                page_images[page.index] = QImage.fromData(page.png, "PNG")
+        for sprite in self.result.sprite_resources:
+            self.sprite_origins[sprite.name] = (sprite.origin_x, sprite.origin_y)
+            if not sprite.frames:
+                continue
+            frame = sprite.frames[0]
+            page_image = page_images.get(frame.texture_page_id)
+            if page_image is None or page_image.isNull():
+                continue
+            bw, bh = max(1, frame.bounding_width), max(1, frame.bounding_height)
+            canvas = QImage(bw, bh, QImage.Format.Format_ARGB32)
+            canvas.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(canvas)
+            painter.drawImage(
+                QRectF(frame.target_x, frame.target_y, frame.target_width, frame.target_height),
+                page_image,
+                QRectF(frame.source_x, frame.source_y, frame.source_width, frame.source_height)
+            )
+            painter.end()
+            self.sprite_pixmaps[sprite.name] = QPixmap.fromImage(canvas)
 
+    def on_sprite_selected(self, row: int):
+        if not self.result or row < 0 or row >= len(self.result.sprite_resources):
+            return
+        sprite = self.result.sprite_resources[row]
+        pixmap = self.sprite_pixmaps.get(sprite.name)
+        self.texture_scene.clear()
+        if pixmap is not None:
+            self.texture_scene.addPixmap(pixmap)
+            self.texture_scene.setSceneRect(QRectF(pixmap.rect()))
+            self.texture_meta_label.setText(
+                f"<b>{sprite.name}</b> — {sprite.width}×{sprite.height}px — "
+                f"{len(sprite.frames)} frame(s), origin ({sprite.origin_x}, {sprite.origin_y})"
+            )
+        else:
+            self.texture_meta_label.setText(
+                f"<b>{sprite.name}</b> — {sprite.width}×{sprite.height}px — "
+                f"No renderable frame (special type {sprite.sprite_type} or missing TXTR page)."
+            )
+
+    def export_all_textures(self):
+        if not self.result or (not self.result.texture_pages and not self.result.textures):
+            QMessageBox.information(self, "No Textures", "No TXTR pages or standalone PNG images were decoded.")
+            return
         out_dir = QFileDialog.getExistingDirectory(
-            self, "Choose Folder for Exported PNGs", str(self.result.path.parent)
+            self, "Choose Folder for Exported Textures", str(self.result.path.parent)
         )
         if not out_dir:
             return
-
         folder = Path(out_dir)
-        exported = 0
-        errors = []
-        try:
-            with self.result.path.open("rb") as source:
-                for tex in self.result.textures:
-                    try:
+        exported, errors = 0, []
+        if self.result.texture_pages:
+            for page in self.result.texture_pages:
+                try:
+                    image = None
+                    if page.bgra is not None and page.width > 0 and page.height > 0:
+                        image = QImage(page.bgra, page.width, page.height, page.width * 4, QImage.Format.Format_ARGB32).copy()
+                    elif page.png:
+                        image = QImage.fromData(page.png, "PNG")
+                    if image is None or image.isNull():
+                        errors.append(f"TXTR page {page.index}: {page.warning or 'unsupported image format'}")
+                        continue
+                    if not image.save(str(folder / f"txtr_page_{page.index:04d}.png"), "PNG"):
+                        raise OSError("Qt could not save PNG")
+                    exported += 1
+                except Exception as exc:
+                    errors.append(f"TXTR page {page.index}: {exc}")
+        else:
+            for tex in self.result.textures:
+                try:
+                    with self.result.path.open("rb") as source:
                         source.seek(tex.file_offset)
                         data = source.read(tex.size)
-                        if len(data) != tex.size or not data.startswith(PNG_MAGIC):
-                            raise OSError("PNG data was incomplete or invalid")
-                        target = folder / (
-                            f"embedded_png_{tex.index:04d}_{tex.width}x{tex.height}.png"
-                        )
-                        target.write_bytes(data)
-                        exported += 1
-                    except OSError as exc:
-                        errors.append(f"Image #{tex.index}: {exc}")
-        except OSError as exc:
-            QMessageBox.critical(self, "Export Failed", str(exc))
-            return
-
-        message = f"Exported {exported} PNG image(s) to:\n{folder}"
+                    (folder / f"embedded_png_{tex.index:04d}_{tex.width}x{tex.height}.png").write_bytes(data)
+                    exported += 1
+                except OSError as exc:
+                    errors.append(f"PNG #{tex.index}: {exc}")
+        message = f"Exported {exported} texture image(s) to:\n{folder}"
         if errors:
-            message += "\n\nErrors:\n" + "\n".join(errors[:10])
-        QMessageBox.information(self, "PNG Export Complete", message)
-        self.statusBar().showMessage(f"Exported {exported} embedded PNG(s).")
+            message += "\n\nSkipped / errors:\n" + "\n".join(errors[:20])
+        QMessageBox.information(self, "Texture Export Complete", message)
+        self.statusBar().showMessage(f"Exported {exported} texture image(s).")
 
     def export_selected_texture(self):
         row = self.texture_list.currentRow()
-        if not self.result or row < 0 or row >= len(self.result.textures):
+        if not self.result or row < 0:
             return
-        tex = self.result.textures[row]
         out_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Texture PNG",
-            f"pizza_tower_txtr_{tex.index}.png",
-            "PNG Images (*.png)"
+            self, "Export Texture PNG", f"pizza_tower_txtr_{row}.png", "PNG Images (*.png)"
         )
         if not out_path:
             return
-        with self.result.path.open("rb") as f:
-            f.seek(tex.file_offset)
-            Path(out_path).write_bytes(f.read(tex.size))
+        if self.result.texture_pages:
+            if row >= len(self.result.texture_pages):
+                return
+            page = self.result.texture_pages[row]
+            if page.bgra is not None and page.width > 0 and page.height > 0:
+                image = QImage(page.bgra, page.width, page.height, page.width * 4, QImage.Format.Format_ARGB32).copy()
+            elif page.png:
+                image = QImage.fromData(page.png, "PNG")
+            else:
+                QMessageBox.warning(self, "Unsupported Texture", page.warning or "This page cannot be exported.")
+                return
+            if image.isNull() or not image.save(out_path, "PNG"):
+                QMessageBox.critical(self, "Export Failed", "Could not encode the selected texture as PNG.")
+                return
+        else:
+            if row >= len(self.result.textures):
+                return
+            tex = self.result.textures[row]
+            with self.result.path.open("rb") as f:
+                f.seek(tex.file_offset)
+                Path(out_path).write_bytes(f.read(tex.size))
         self.statusBar().showMessage(f"Saved texture to {out_path}")
 
     # -----------------------------------------------------------------------
