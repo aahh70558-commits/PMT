@@ -789,7 +789,7 @@ class PizzaModTool(QMainWindow):
         left_layout = QVBoxLayout(left)
         left.setMaximumWidth(300)
 
-        left_layout.addWidget(QLabel("<b>Embedded PNG Images (whole data.win)</b>"))
+        left_layout.addWidget(QLabel("<b>TXTR Texture Pages</b>"))
         self.texture_list = QListWidget()
         self.texture_list.currentRowChanged.connect(self.on_texture_selected)
         left_layout.addWidget(self.texture_list, 1)
@@ -798,7 +798,7 @@ class PizzaModTool(QMainWindow):
         self.export_tex_btn.clicked.connect(self.export_selected_texture)
         left_layout.addWidget(self.export_tex_btn)
 
-        self.export_all_tex_btn = QPushButton("Export All Found PNGs…")
+        self.export_all_tex_btn = QPushButton("Export All TXTR Pages…")
         self.export_all_tex_btn.clicked.connect(self.export_all_textures)
         left_layout.addWidget(self.export_all_tex_btn)
 
@@ -1179,7 +1179,7 @@ class PizzaModTool(QMainWindow):
 
         self.room_scene.setSceneRect(-64, -64, room.width + 128, room.height + 128)
         self.room_info_label.setText(
-            f"<b>{room.name}</b> — {room.width}×{room.height}px — {len(room.instances)} object(s)"
+            f"<b>{room.name}</b> — {room.width}×{room.height}px — {len(room.instances)} object(s), {len(room.layers)} layer(s)"
         )
 
     def on_instance_selected(self, inst: RoomInstance):
