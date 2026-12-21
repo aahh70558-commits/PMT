@@ -1366,7 +1366,9 @@ class PizzaModTool(QMainWindow):
         if not self.result or page_index < 0 or page_index >= len(self.result.texture_pages):
             return None
         if page_index in self.page_images:
-            return self.page_images[page_index]
+            image = self.page_images.pop(page_index)
+            self.page_images[page_index] = image
+            return image
         page = self.result.texture_pages[page_index]
         try:
             with self.result.path.open("rb") as handle:
@@ -1388,6 +1390,8 @@ class PizzaModTool(QMainWindow):
                 return None
             page.width, page.height, page.format = image.width(), image.height(), fmt
             self.page_images[page_index] = image.copy()
+            while len(self.page_images) > 6:
+                self.page_images.pop(next(iter(self.page_images)))
             return self.page_images[page_index]
         except Exception as exc:
             page.warning = str(exc)
@@ -1418,6 +1422,10 @@ class PizzaModTool(QMainWindow):
         pixmap = QPixmap.fromImage(canvas)
         self.sprite_pixmaps[sprite_name] = pixmap
         self.sprite_origins[sprite_name] = (sprite.origin_x, sprite.origin_y)
+        while len(self.sprite_pixmaps) > 256:
+            oldest = next(iter(self.sprite_pixmaps))
+            self.sprite_pixmaps.pop(oldest, None)
+            self.sprite_origins.pop(oldest, None)
         return pixmap
 
     def on_texture_selected(self, row: int):
@@ -1518,6 +1526,7 @@ class PizzaModTool(QMainWindow):
                     exported += 1
                 else:
                     errors.append(f"TXTR page {page.index}: PNG save failed")
+                self.page_images.pop(page.index, None)
         else:
             for tex in self.result.textures:
                 try:
