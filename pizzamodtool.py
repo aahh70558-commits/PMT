@@ -18,6 +18,8 @@ import mmap
 import re
 import struct
 import sys
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -618,6 +620,7 @@ class PizzaModTool(QMainWindow):
         self.tabs.addTab(self._build_textures_tab(), "Textures & Sprites")
         self.tabs.addTab(self._build_gml_tab(), "GML Scripts")
         self.tabs.addTab(self._build_chunks_tab(), "Raw Chunks (FORM)")
+        self.tabs.addTab(self._build_xdelta_tab(), "XDelta Patch")
 
         self.setCentralWidget(central)
         self.statusBar().showMessage("Ready — Read-only safe mode active.")
@@ -829,6 +832,119 @@ class PizzaModTool(QMainWindow):
 
         layout.addWidget(splitter, 1)
         return tab
+
+    # --- Tab 5: XDelta patch export ---
+    def _build_xdelta_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(QLabel("<b>Create an .xdelta patch</b>"))
+        layout.addWidget(QLabel(
+            "Choose the clean/original data.win as the source and the edited data.win "
+            "as the target. PMT writes a patch that transforms the source into the target."
+        ))
+
+        source_row = QHBoxLayout()
+        self.xdelta_source = QLineEdit()
+        self.xdelta_source.setPlaceholderText("Original / clean data.win")
+        source_btn = QPushButton("Browse…")
+        source_btn.clicked.connect(lambda: self._browse_xdelta_file(self.xdelta_source))
+        source_row.addWidget(QLabel("Original:"))
+        source_row.addWidget(self.xdelta_source, 1)
+        source_row.addWidget(source_btn)
+        layout.addLayout(source_row)
+
+        target_row = QHBoxLayout()
+        self.xdelta_target = QLineEdit()
+        self.xdelta_target.setPlaceholderText("Modified data.win")
+        target_btn = QPushButton("Browse…")
+        target_btn.clicked.connect(lambda: self._browse_xdelta_file(self.xdelta_target))
+        target_row.addWidget(QLabel("Modified:"))
+        target_row.addWidget(self.xdelta_target, 1)
+        target_row.addWidget(target_btn)
+        layout.addLayout(target_row)
+
+        output_row = QHBoxLayout()
+        self.xdelta_output = QLineEdit()
+        self.xdelta_output.setPlaceholderText("Output patch.xdelta")
+        output_btn = QPushButton("Save As…")
+        output_btn.clicked.connect(self._browse_xdelta_output)
+        output_row.addWidget(QLabel("Patch:"))
+        output_row.addWidget(self.xdelta_output, 1)
+        output_row.addWidget(output_btn)
+        layout.addLayout(output_row)
+
+        self.xdelta_info = QLabel(
+            "Requires xdelta3 on PATH. This exports a binary difference between two files; "
+            "it does not apply unsaved editor changes to data.win."
+        )
+        self.xdelta_info.setWordWrap(True)
+        layout.addWidget(self.xdelta_info)
+
+        self.xdelta_create_btn = QPushButton("Convert changes into .xdelta")
+        self.xdelta_create_btn.clicked.connect(self.create_xdelta_patch)
+        layout.addWidget(self.xdelta_create_btn)
+        layout.addStretch(1)
+        return tab
+
+    def _browse_xdelta_file(self, field: QLineEdit):
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Choose data.win file", str(Path.home()),
+            "GameMaker files (*.win *.dat);;All files (*)"
+        )
+        if filename:
+            field.setText(filename)
+
+    def _browse_xdelta_output(self):
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Save XDelta Patch", "pizza_tower_changes.xdelta",
+            "XDelta patches (*.xdelta);;All files (*)"
+        )
+        if filename:
+            self.xdelta_output.setText(filename)
+
+    def create_xdelta_patch(self):
+        source = Path(self.xdelta_source.text().strip()).expanduser()
+        target = Path(self.xdelta_target.text().strip()).expanduser()
+        output_text = self.xdelta_output.text().strip()
+        if not source.is_file() or not target.is_file():
+            QMessageBox.warning(self, "Missing input", "Choose an existing original and modified data.win file.")
+            return
+        if source.resolve() == target.resolve():
+            QMessageBox.warning(self, "Invalid input", "Original and modified files must be different.")
+            return
+        if not output_text:
+            QMessageBox.warning(self, "Missing output", "Choose where to save the .xdelta patch.")
+            return
+        output = Path(output_text).expanduser()
+        if output.resolve() in (source.resolve(), target.resolve()):
+            QMessageBox.warning(self, "Invalid output", "The patch must not overwrite either input file.")
+            return
+        executable = shutil.which("xdelta3") or shutil.which("xdelta")
+        if not executable:
+            QMessageBox.critical(
+                self, "xdelta3 not found",
+                "Install xdelta3 and make sure the xdelta3 command is available on PATH."
+            )
+            return
+        try:
+            completed = subprocess.run(
+                [executable, "-e", "-s", str(source), str(target), str(output)],
+                capture_output=True, text=True, timeout=600, check=False
+            )
+            if completed.returncode != 0:
+                output.unlink(missing_ok=True)
+                detail = (completed.stderr or completed.stdout or "Unknown xdelta error").strip()
+                QMessageBox.critical(self, "Patch creation failed", detail)
+                return
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            output.unlink(missing_ok=True)
+            QMessageBox.critical(self, "Patch creation failed", str(exc))
+            return
+        self.xdelta_info.setText(
+            f"Created {output.name} ({format_bytes(output.stat().st_size)}). "
+            f"Source: {source.name} → Target: {target.name}"
+        )
+        self.statusBar().showMessage(f"Created XDelta patch: {output}")
 
     def _build_menu(self):
         file_menu = self.menuBar().addMenu("&File")
