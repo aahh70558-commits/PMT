@@ -8,7 +8,7 @@
     <AssemblyName>PMT.Backend</AssemblyName>
     <RootNamespace>PMT.Backend</RootNamespace>
     <UndertaleModToolRoot Condition="'$(UndertaleModToolRoot)' == '' and '$(PMT_UMT_SOURCE)' != ''">$(PMT_UMT_SOURCE)</UndertaleModToolRoot>
-    <UndertaleModToolRoot Condition="'$(UndertaleModToolRoot)' == ''">$(MSBuildThisFileDirectory)..\vendor\UndertaleModTool</UndertaleModToolRoot>
+    <UndertaleModToolRoot Condition="'$(UndertaleModToolRoot)' == ''">$(MSBuildThisFileDirectory)../vendor/UndertaleModTool</UndertaleModToolRoot>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(UndertaleModToolRoot)/UndertaleModLib/UndertaleModLib.csproj" />
