@@ -92,3 +92,20 @@ python -m py_compile pizzamodtool.py gm_asset_pipeline.py gm_serialization.py
 ```
 
 GitHub Actions runs the same checks on pushes and pull requests.
+
+
+## Safe editing primitives (experimental)
+
+`gm_editing.py` adds profile-driven binary edit helpers with regression tests:
+
+- FMOD bank chunk listing and verbatim chunk export for inspection; same-size chunk payload replacement only.
+- TXTR blob append-and-pointer update for callers with verified record offsets.
+- Fixed-width SPRT dimension/origin and TPAG atlas-rectangle edits.
+- GMS2 instance record encoding and room GameObjects pointer-list rebuilds, including adding/removing instance IDs.
+- Fixed-count layer instance-ID updates.
+
+These helpers are **not yet a complete end-to-end editor workflow**. In particular, bank chunk export is not decoding individual audio samples, changing bank chunk sizes is rejected, and variable-size layer record rebuilding is not implemented. The room pointer-list helper does not itself rebuild layer records; callers must keep layer membership consistent. Sprite frame-count changes and resource-table insertion/removal are not implemented.
+
+GML VM disassembly remains available for supported bytecode versions, but source-level GML decompilation and recompilation are not implemented. Texture decoding remains available for the supported formats listed above; arbitrary image import/re-encoding into every target GameMaker texture format is not implemented.
+
+The editing helpers require offsets and format flags from a verified parser/version profile. Do not use them to write a real game file unless the relevant resource layout has been validated against that exact Pizza Tower build. Run all regression tests with `python -m unittest discover -s tests -v`.
