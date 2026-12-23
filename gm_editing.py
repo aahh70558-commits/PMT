@@ -114,7 +114,7 @@ def replace_txtr_blob(data: bytes, *, pointer_offset: int, size_offset: int,
     result = bytearray(data)
     result.extend(bytes(new_offset - len(result)))
     result.extend(blob)
-    struct.pack_into("<II", result, pointer_offset, new_offset, len(blob))
+    struct.pack_into("<I", result, pointer_offset, new_offset)\n    struct.pack_into("<I", result, size_offset, len(blob))
     if result[:4] == b"FORM":
         struct.pack_into("<I", result, 4, len(result) - 8)
     return bytes(result)
