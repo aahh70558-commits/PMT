@@ -17,4 +17,19 @@ jobs:
       - name: Run parser regression tests
         run: python -m unittest discover -s tests -v
       - name: Compile application modules
-        run: python -m py_compile pizzamodtool.py gm_asset_pipeline.py gm_serialization.py gm_editing.py umt_backend.py
+        run: python -m py_compile pizzamodtool.py gm_asset_pipeline.py gm_serialization.py gm_editing.py umt_backend.py pmt_dotnet_bridge.py pmt_advanced.py
+
+  dotnet-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Get UndertaleModTool source
+        run: git clone --depth 1 https://github.com/UnderminersTeam/UndertaleModTool.git vendor/UndertaleModTool
+      - name: Initialize UMT submodules
+        working-directory: vendor/UndertaleModTool
+        run: git submodule update --init --recursive
+      - name: Build PMT UndertaleModLib bridge
+        run: dotnet build backend/PMT.Backend.csproj -c Release
