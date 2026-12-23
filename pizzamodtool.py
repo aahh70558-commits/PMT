@@ -30,6 +30,8 @@ from PySide6.QtGui import (
     QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap, QBrush, QTransform,
     QSyntaxHighlighter, QTextCharFormat
 )
+from umt_backend import UMTCommand
+
 from gm_asset_pipeline import (
     parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared, inspect_compiled_payload,
     detect_game_maker_version, parse_sprite_resources, parse_texture_pages, find_bank_files,
@@ -1304,6 +1306,53 @@ class PizzaModTool(QMainWindow):
         )
         self.statusBar().showMessage(f"Created XDelta mod: {output}")
 
+    def run_umt_script(self):
+        if not self.result:
+            QMessageBox.information(self, "No data file", "Open a Pizza Tower data.win or reconstructed mod first.")
+            return
+        cli_path, _ = QFileDialog.getOpenFileName(
+            self, "Select UndertaleModTool CLI (optional)", str(Path.home()),
+            "UTMT CLI (*.dll *.exe);;All files (*)"
+        )
+        backend = UMTCommand.discover(cli_path or None)
+        if backend is None:
+            QMessageBox.warning(
+                self, "UTMT CLI not found",
+                "Install/build the UndertaleModTool Community Edition CLI and select its executable or DLL. "
+                "On Linux, a .dll requires the .NET runtime and dotnet on PATH."
+            )
+            return
+        script_name, _ = QFileDialog.getOpenFileName(
+            self, "Choose UMT C# script", str(Path.home()),
+            "UndertaleModTool scripts (*.csx);;All files (*)"
+        )
+        if not script_name:
+            return
+        default_name = f"{self.result.path.stem}_umt_edited.win"
+        output_name, _ = QFileDialog.getSaveFileName(
+            self, "Save UMT-processed data.win", str(self.result.path.with_name(default_name)),
+            "GameMaker data files (*.win);;All files (*)"
+        )
+        if not output_name:
+            return
+        try:
+            completed = backend.run_script(self.result.path, script_name, output_name)
+            self.xdelta_target.setText(str(Path(output_name).resolve()))
+            self.load_file(Path(output_name))
+            self.xdelta_info.setText(
+                f"✓ UMT script completed. Output: {Path(output_name).name}. "
+                "The output is selected as the modified target for .xdelta creation."
+            )
+            self.tabs.setCurrentWidget(self.tabs.widget(4))
+            self.statusBar().showMessage("UndertaleModTool script completed successfully.")
+            if completed.stdout.strip():
+                QMessageBox.information(
+                    self, "UMT script completed",
+                    f"Saved {output_name}\n\n{completed.stdout[-3500:]}"
+                )
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            QMessageBox.critical(self, "UMT script failed", str(exc))
+
     def _build_menu(self):
         file_menu = self.menuBar().addMenu("&File")
         open_action = QAction("&Open data.win…", self)
@@ -1315,6 +1364,11 @@ class PizzaModTool(QMainWindow):
         save_action.setShortcut("Ctrl+Shift+S")
         save_action.triggered.connect(self.save_edited_data_win)
         file_menu.addAction(save_action)
+
+        umt_action = QAction("Run UMT script on current data.win…", self)
+        umt_action.setToolTip("Use UndertaleModTool's serializer/compiler through its CLI")
+        umt_action.triggered.connect(self.run_umt_script)
+        file_menu.addAction(umt_action)
 
         exit_action = QAction("E&xit", self)
         exit_action.setShortcut("Ctrl+Q")
