@@ -25,7 +25,7 @@ class DotNetBridgeTests(unittest.TestCase):
     def test_nonzero_backend_exit_is_reported(self):
         bridge = PMTDotNetBridge()
         bridge.dotnet = "/usr/bin/dotnet"
-        bridge.project = Path("/tmp/PMT.Backend.csproj")
+        bridge.project = Path(__file__).resolve().parents[1] / "backend" / "PMT.Backend.csproj"
         result = subprocess.CompletedProcess([], 1, "", "serialization failed")
         with patch("pmt_dotnet_bridge.subprocess.run", return_value=result):
             with self.assertRaisesRegex(BridgeError, "serialization failed"):
