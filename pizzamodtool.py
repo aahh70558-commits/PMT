@@ -31,6 +31,7 @@ from PySide6.QtGui import (
     QSyntaxHighlighter, QTextCharFormat
 )
 from umt_backend import UMTCommand
+from pmt_advanced import install_advanced_tools
 
 from gm_asset_pipeline import (
     parse_tpag_items, inspect_fmod_bank as inspect_fmod_bank_shared, inspect_compiled_payload,
@@ -723,6 +724,7 @@ class PizzaModTool(QMainWindow):
 
         self._build_ui()
         self._build_menu()
+        install_advanced_tools(self)
 
     def _build_ui(self):
         self.setStyleSheet("""
