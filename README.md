@@ -109,3 +109,34 @@ These helpers are **not yet a complete end-to-end editor workflow**. In particul
 GML VM disassembly remains available for supported bytecode versions, but source-level GML decompilation and recompilation are not implemented. Texture decoding remains available for the supported formats listed above; arbitrary image import/re-encoding into every target GameMaker texture format is not implemented.
 
 The editing helpers require offsets and format flags from a verified parser/version profile. Do not use them to write a real game file unless the relevant resource layout has been validated against that exact Pizza Tower build. Run all regression tests with `python -m unittest discover -s tests -v`.
+
+
+## UndertaleModTool Community Edition backend
+
+PMT can optionally invoke the **UndertaleModTool Community Edition (UTMTCE) CLI**
+to run user-selected `.csx` scripts against the currently loaded GameMaker file.
+This is the preferred route for complex operations already implemented by UMT,
+including room/layer edits, instance insertion/removal, GML compilation, and
+resource import/export. The script and the selected UTMT build determine which
+operations are supported.
+
+Use **File → Run UMT script on current data.win…**, select the UTMT CLI
+executable (or its .NET DLL on Linux with `dotnet` installed), choose a
+`.csx` script, and save the rebuilt output. PMT then loads the result and
+selects it as the modified input for XDelta export.
+
+PMT's Python room/resource code remains the native UI and preview layer. The
+UMT CLI integration delegates serialization/compiler work rather than
+pretending PMT's experimental fixed-offset helpers are a complete GameMaker
+writer. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for attribution
+and licensing details.
+
+## XDelta compatibility metadata
+
+When PMT creates a patch, it also writes `<patch>.xdelta.json` with the base
+file's SHA-256 and size, plus the modified file's SHA-256 and size. When that
+sidecar is present, applying the patch checks the selected base file and warns
+before continuing if its hash does not match. This helps catch the wrong
+Pizza Tower build (such as accidentally using a Lap 3 DX-derived base).
+Patches from other tools may not have a sidecar, in which case PMT cannot
+verify their expected base automatically.
