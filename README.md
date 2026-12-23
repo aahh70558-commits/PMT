@@ -140,3 +140,36 @@ before continuing if its hash does not match. This helps catch the wrong
 Pizza Tower build (such as accidentally using a Lap 3 DX-derived base).
 Patches from other tools may not have a sidecar, in which case PMT cannot
 verify their expected base automatically.
+
+
+## UndertaleModLib .NET bridge
+
+PMT now has an optional C# backend that references the original UMT
+\`UndertaleModLib\` project. The existing PySide6 application remains Python;
+it communicates with the backend through a JSON process interface.
+
+To build the backend, install the .NET 10 SDK and clone the OG UMT source into
+\`vendor/UndertaleModTool\` (or set \`PMT_UMT_SOURCE\` to an existing checkout):
+
+\`\`\`bash
+git clone https://github.com/UnderminersTeam/UndertaleModTool.git vendor/UndertaleModTool
+dotnet build backend/PMT.Backend.csproj -c Release
+\`\`\`
+
+The new **Advanced Editing** tab currently supports:
+- Listing sprites through UndertaleModLib.
+- Editing sprite dimensions and origin.
+- Creating an empty sprite resource (metadata only; image-frame import is not implemented yet).
+- Deleting a sprite only when no GameMaker object references it.
+- Assigning or clearing an object's sprite reference.
+- Creating UMT C# script files, running a selected \`.csx\` script through the UMT CLI,
+  and exporting the selected compiled CODE bytecode for inspection.
+
+Every .NET write uses UMT's serializer and saves to a new output file; PMT will not
+overwrite the currently opened source file. Special Spine/SWF sprite variants are
+refused by the initial metadata editor until their extra data can be handled safely.
+
+**Script limitation:** The existing Python CODE view still shows bytecode disassembly,
+not reconstructed GML source. Full source-level GML decompilation and recompilation
+through the library is a separate next milestone; the script runner delegates those
+operations to UMT C# scripts rather than pretending the disassembly is editable GML.
