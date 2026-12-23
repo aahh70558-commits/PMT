@@ -13,6 +13,7 @@ Run:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mmap
 import re
@@ -722,6 +723,29 @@ class PizzaModTool(QMainWindow):
         self._build_menu()
 
     def _build_ui(self):
+        self.setStyleSheet("""
+            QMainWindow, QWidget { background: #20232b; color: #e8eaf0; }
+            QTabWidget::pane { border: 1px solid #424958; border-radius: 8px; top: -1px; }
+            QTabBar::tab { background: #303642; color: #cbd2df; padding: 9px 15px;
+                           margin-right: 3px; border-top-left-radius: 7px;
+                           border-top-right-radius: 7px; }
+            QTabBar::tab:selected { background: #e85d3f; color: white; font-weight: 700; }
+            QPushButton { background: #394354; color: #f4f6fb; border: 1px solid #59677d;
+                          border-radius: 6px; padding: 7px 12px; }
+            QPushButton:hover { background: #4a5b73; border-color: #8aa4c7; }
+            QPushButton:pressed { background: #273244; }
+            QPushButton:disabled { background: #292e38; color: #727b89; border-color: #3b414d; }
+            QLineEdit, QPlainTextEdit, QListWidget, QTableWidget {
+                background: #171a21; color: #e8eaf0; border: 1px solid #465064;
+                border-radius: 5px; padding: 5px; selection-background-color: #b94d3a;
+            }
+            QLabel { color: #e8eaf0; }
+            QHeaderView::section { background: #343d4b; color: #f4f6fb; padding: 6px;
+                                   border: 1px solid #465064; }
+            QStatusBar { background: #171a21; color: #aeb8c8; }
+            QMenuBar, QMenu { background: #282e39; color: #e8eaf0; }
+            QMenu::item:selected { background: #b94d3a; }
+        """)
         central = QWidget()
         root = QVBoxLayout(central)
 
@@ -969,89 +993,112 @@ class PizzaModTool(QMainWindow):
         layout.addWidget(splitter, 1)
         return tab
 
-    # --- Tab 5: XDelta patch export ---
+    # --- Tab 5: XDelta patch workflow ---
     def _build_xdelta_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.addWidget(QLabel("<b>Open, inspect and create .xdelta patches</b>"))
-        layout.addWidget(QLabel(
-            "Apply an existing patch to its clean vanilla data.win, inspect the patched game, "
-            "then export the applied data.win and use it as the target when rebuilding a patch."
-        ))
+        intro = QLabel(
+            "<h2 style='color:#ff795e'>🍕 Pizza Tower XDelta Workshop</h2>"
+            "<span style='color:#b8c4d8'>Apply community mods, inspect the result, "
+            "or package your own changes into a shareable .xdelta patch.</span>"
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
 
+        apply_box = QWidget()
+        apply_box.setStyleSheet("QWidget { background:#293342; border:1px solid #52647c; border-radius:9px; }")
+        apply_layout = QVBoxLayout(apply_box)
+        apply_layout.addWidget(QLabel("<b style='color:#78c7ff'>1 · APPLY A MOD PATCH</b>"))
+        apply_layout.addWidget(QLabel("Choose the .xdelta mod and the exact clean base file it was built for."))
         patch_row = QHBoxLayout()
         self.xdelta_patch_input = QLineEdit()
-        self.xdelta_patch_input.setPlaceholderText("Existing .xdelta patch")
-        patch_btn = QPushButton("Browse patch…")
+        self.xdelta_patch_input.setPlaceholderText("Select a community .xdelta / .vcdiff mod")
+        patch_btn = QPushButton("Browse mod…")
         patch_btn.clicked.connect(self._browse_xdelta_patch)
-        patch_row.addWidget(QLabel("Patch:"))
         patch_row.addWidget(self.xdelta_patch_input, 1)
         patch_row.addWidget(patch_btn)
-        layout.addLayout(patch_row)
+        apply_layout.addLayout(patch_row)
 
         base_row = QHBoxLayout()
         self.xdelta_base_input = QLineEdit()
-        self.xdelta_base_input.setPlaceholderText("Clean vanilla data.win required by this patch")
-        base_btn = QPushButton("Browse base…")
+        self.xdelta_base_input.setPlaceholderText("Clean Pizza Tower data.win required by this mod")
+        base_btn = QPushButton("Choose base data.win…")
         base_btn.clicked.connect(lambda: self._browse_xdelta_file(self.xdelta_base_input))
-        base_row.addWidget(QLabel("Base:"))
         base_row.addWidget(self.xdelta_base_input, 1)
         base_row.addWidget(base_btn)
-        layout.addLayout(base_row)
+        apply_layout.addLayout(base_row)
 
+        self.xdelta_base_status = QLabel("Base compatibility: not checked")
+        self.xdelta_base_status.setStyleSheet("color:#f2c879; padding:3px;")
+        apply_layout.addWidget(self.xdelta_base_status)
         apply_row = QHBoxLayout()
-        self.xdelta_apply_btn = QPushButton("Apply patch and open in PMT")
+        self.xdelta_apply_btn = QPushButton("▶  Apply mod and open result in PMT")
+        self.xdelta_apply_btn.setStyleSheet("QPushButton { background:#2479a8; font-weight:700; padding:10px; } QPushButton:hover { background:#3294c9; }")
         self.xdelta_apply_btn.clicked.connect(self.apply_xdelta_patch)
-        self.xdelta_export_btn = QPushButton("Export applied data.win…")
+        self.xdelta_export_btn = QPushButton("Export patched data.win…")
         self.xdelta_export_btn.clicked.connect(self.export_applied_xdelta_data)
         self.xdelta_export_btn.setEnabled(False)
-        apply_row.addWidget(self.xdelta_apply_btn)
-        apply_row.addWidget(self.xdelta_export_btn)
-        layout.addLayout(apply_row)
+        apply_row.addWidget(self.xdelta_apply_btn, 2)
+        apply_row.addWidget(self.xdelta_export_btn, 1)
+        apply_layout.addLayout(apply_row)
+        layout.addWidget(apply_box)
 
+        create_box = QWidget()
+        create_box.setStyleSheet("QWidget { background:#303044; border:1px solid #625779; border-radius:9px; }")
+        create_layout = QVBoxLayout(create_box)
+        create_layout.addWidget(QLabel("<b style='color:#c6a6ff'>2 · CREATE YOUR OWN MOD PATCH</b>"))
+        create_layout.addWidget(QLabel("The original is the exact base game file. The modified file contains your edits."))
         source_row = QHBoxLayout()
         self.xdelta_source = QLineEdit()
-        self.xdelta_source.setPlaceholderText("Original / clean data.win")
-        source_btn = QPushButton("Browse…")
+        self.xdelta_source.setPlaceholderText("Original / clean base data.win")
+        source_btn = QPushButton("Choose original…")
         source_btn.clicked.connect(lambda: self._browse_xdelta_file(self.xdelta_source))
-        source_row.addWidget(QLabel("Original:"))
         source_row.addWidget(self.xdelta_source, 1)
         source_row.addWidget(source_btn)
-        layout.addLayout(source_row)
+        create_layout.addLayout(source_row)
 
         target_row = QHBoxLayout()
         self.xdelta_target = QLineEdit()
-        self.xdelta_target.setPlaceholderText("Modified data.win")
-        target_btn = QPushButton("Browse…")
+        self.xdelta_target.setPlaceholderText("Modified data.win (your edited build)")
+        target_btn = QPushButton("Choose modified…")
         target_btn.clicked.connect(lambda: self._browse_xdelta_file(self.xdelta_target))
-        target_row.addWidget(QLabel("Modified:"))
         target_row.addWidget(self.xdelta_target, 1)
         target_row.addWidget(target_btn)
-        layout.addLayout(target_row)
+        create_layout.addLayout(target_row)
 
         output_row = QHBoxLayout()
         self.xdelta_output = QLineEdit()
-        self.xdelta_output.setPlaceholderText("Output patch.xdelta")
-        output_btn = QPushButton("Save As…")
+        self.xdelta_output.setPlaceholderText("Name your mod, e.g. my_pizza_tower_mod.xdelta")
+        output_btn = QPushButton("Save patch as…")
         output_btn.clicked.connect(self._browse_xdelta_output)
-        output_row.addWidget(QLabel("Patch:"))
         output_row.addWidget(self.xdelta_output, 1)
         output_row.addWidget(output_btn)
-        layout.addLayout(output_row)
+        create_layout.addLayout(output_row)
+
+        self.xdelta_create_btn = QPushButton("✦  BUILD .XDELTA MOD")
+        self.xdelta_create_btn.setStyleSheet("QPushButton { background:#27875d; font-weight:800; padding:11px; } QPushButton:hover { background:#35a875; }")
+        self.xdelta_create_btn.clicked.connect(self.create_xdelta_patch)
+        create_layout.addWidget(self.xdelta_create_btn)
+        layout.addWidget(create_box)
 
         self.xdelta_info = QLabel(
-            "Requires xdelta3 on PATH. Applying a patch opens its resulting data.win for inspection. "
-            "PMT's current resource editors are preview/session tools and do not yet serialize edits "
-            "back into GameMaker chunks; export the applied file before making external binary edits."
+            "Tip: PMT writes a small .json compatibility sidecar beside patches it creates. "
+            "When present, PMT checks the base file's SHA-256 before applying the patch. "
+            "Patches from elsewhere may not include this metadata."
         )
         self.xdelta_info.setWordWrap(True)
+        self.xdelta_info.setStyleSheet("color:#aebbd0; padding:8px;")
         layout.addWidget(self.xdelta_info)
-
-        self.xdelta_create_btn = QPushButton("Convert changes into .xdelta")
-        self.xdelta_create_btn.clicked.connect(self.create_xdelta_patch)
-        layout.addWidget(self.xdelta_create_btn)
         layout.addStretch(1)
         return tab
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
 
     def _browse_xdelta_patch(self):
         filename, _ = QFileDialog.getOpenFileName(
@@ -1068,15 +1115,42 @@ class PizzaModTool(QMainWindow):
             QMessageBox.warning(self, "Missing patch", "Choose an existing .xdelta patch.")
             return
         if not base.is_file():
-            QMessageBox.warning(self, "Missing base file", "Choose the clean vanilla data.win required by this patch.")
+            QMessageBox.warning(self, "Missing base file", "Choose the clean data.win required by this patch.")
             return
         try:
             with base.open("rb") as handle:
                 if handle.read(4) != b"FORM":
                     raise ValueError("The selected base file does not start with a GameMaker FORM header.")
-        except OSError as exc:
-            QMessageBox.critical(self, "Cannot read base file", str(exc))
+            base_hash = self._sha256_file(base)
+            sidecar = Path(str(patch) + ".json")
+            if sidecar.is_file():
+                metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+                expected = metadata.get("base_sha256")
+                if expected and expected.lower() != base_hash.lower():
+                    self.xdelta_base_status.setText(
+                        "⚠ BASE MISMATCH — this patch was created from a different data.win!"
+                    )
+                    self.xdelta_base_status.setStyleSheet("color:#ff7777; font-weight:700; padding:3px;")
+                    answer = QMessageBox.warning(
+                        self, "Wrong base file?",
+                        "The selected data.win does NOT match the base file recorded when this patch was created.\n\n"
+                        f"Expected SHA-256: {expected}\nSelected SHA-256: {base_hash}\n\n"
+                        "Applying it may fail or produce an unexpected game build (for example, a different modded version). Continue anyway?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No
+                    )
+                    if answer != QMessageBox.StandardButton.Yes:
+                        return
+                else:
+                    self.xdelta_base_status.setText("✓ Base file matches this patch's recorded SHA-256.")
+                    self.xdelta_base_status.setStyleSheet("color:#75d6a0; font-weight:700; padding:3px;")
+            else:
+                self.xdelta_base_status.setText("ℹ No PMT metadata found; compatibility cannot be verified.")
+                self.xdelta_base_status.setStyleSheet("color:#f2c879; padding:3px;")
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.critical(self, "Cannot inspect base / patch metadata", str(exc))
             return
+
         executable = shutil.which("xdelta3") or shutil.which("xdelta")
         if not executable:
             QMessageBox.critical(self, "xdelta3 not found", "Install xdelta3 and make sure it is available on PATH.")
@@ -1096,7 +1170,6 @@ class PizzaModTool(QMainWindow):
             with output.open("rb") as handle:
                 if handle.read(4) != b"FORM":
                     raise ValueError("Patch output is not a valid GameMaker FORM data.win.")
-            # Keep the temporary file alive for the loaded scanner and export action.
             old_temp = self._xdelta_temp_dir
             self._xdelta_temp_dir = workdir
             self._xdelta_base_path = base.resolve()
@@ -1108,8 +1181,8 @@ class PizzaModTool(QMainWindow):
             if old_temp and old_temp.exists():
                 shutil.rmtree(old_temp, ignore_errors=True)
             self.xdelta_info.setText(
-                f"Applied {patch.name} successfully. Loaded patched_data.win ({format_bytes(output.stat().st_size)}). "
-                "The clean base is retained for rebuilding a patch."
+                f"✓ Applied {patch.name}. Reconstructed data.win: {format_bytes(output.stat().st_size)}. "
+                "You can now inspect the modded resources or export the reconstructed file."
             )
             self.statusBar().showMessage(f"Applied XDelta patch: {patch.name}")
         except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError) as exc:
@@ -1165,12 +1238,26 @@ class PizzaModTool(QMainWindow):
         if source.resolve() == target.resolve():
             QMessageBox.warning(self, "Invalid input", "Original and modified files must be different.")
             return
+        try:
+            for label, candidate in (("Original", source), ("Modified", target)):
+                with candidate.open("rb") as handle:
+                    if handle.read(4) != b"FORM":
+                        raise ValueError(f"{label} file is not a GameMaker FORM data.win: {candidate}")
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Invalid GameMaker input", str(exc))
+            return
         if not output_text:
             QMessageBox.warning(self, "Missing output", "Choose where to save the .xdelta patch.")
             return
         output = Path(output_text).expanduser()
+        if output.suffix.lower() != ".xdelta":
+            output = output.with_suffix(".xdelta")
+            self.xdelta_output.setText(str(output))
         if output.resolve() in (source.resolve(), target.resolve()):
             QMessageBox.warning(self, "Invalid output", "The patch must not overwrite either input file.")
+            return
+        if not output.parent.exists():
+            QMessageBox.warning(self, "Missing folder", "The selected output folder does not exist.")
             return
         executable = shutil.which("xdelta3") or shutil.which("xdelta")
         if not executable:
@@ -1179,25 +1266,43 @@ class PizzaModTool(QMainWindow):
                 "Install xdelta3 and make sure the xdelta3 command is available on PATH."
             )
             return
+        self.xdelta_info.setText("Building patch… hashing the exact base and modified files.")
+        QApplication.processEvents()
         try:
+            source_hash = self._sha256_file(source)
+            target_hash = self._sha256_file(target)
             completed = subprocess.run(
                 [executable, "-e", "-s", str(source), str(target), str(output)],
-                capture_output=True, text=True, timeout=600, check=False
+                capture_output=True, text=True, timeout=900, check=False
             )
-            if completed.returncode != 0:
+            if completed.returncode != 0 or not output.is_file():
                 output.unlink(missing_ok=True)
                 detail = (completed.stderr or completed.stdout or "Unknown xdelta error").strip()
-                QMessageBox.critical(self, "Patch creation failed", detail)
-                return
-        except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(detail)
+            metadata = {
+                "format": "PMT XDelta compatibility metadata",
+                "metadata_version": 1,
+                "patch_file": output.name,
+                "base_file": source.name,
+                "base_size": source.stat().st_size,
+                "base_sha256": source_hash,
+                "modified_file": target.name,
+                "modified_size": target.stat().st_size,
+                "modified_sha256": target_hash,
+                "created_by": "Pizza Mod Tool"
+            }
+            sidecar = Path(str(output) + ".json")
+            sidecar.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
             output.unlink(missing_ok=True)
             QMessageBox.critical(self, "Patch creation failed", str(exc))
             return
         self.xdelta_info.setText(
-            f"Created {output.name} ({format_bytes(output.stat().st_size)}). "
-            f"Source: {source.name} → Target: {target.name}"
+            f"✓ Created {output.name} ({format_bytes(output.stat().st_size)}). "
+            f"Base: {source.name} · Modified: {target.name}. "
+            f"Compatibility metadata saved as {sidecar.name}."
         )
-        self.statusBar().showMessage(f"Created XDelta patch: {output}")
+        self.statusBar().showMessage(f"Created XDelta mod: {output}")
 
     def _build_menu(self):
         file_menu = self.menuBar().addMenu("&File")
