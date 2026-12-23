@@ -19,3 +19,17 @@ PMT's `umt_backend.py` is an integration/launcher written for PMT; it invokes
 an independently installed UTMT CLI and does not bundle UTMT source code.
 Any UTMT-derived source code added to PMT in the future must retain its
 copyright/license notices and be distributed in compliance with GPL-3.0.
+
+
+## UndertaleModLib (original UndertaleModTool)
+
+The optional PMT .NET backend references and builds against the UndertaleModLib
+project from the original UndertaleModTool source tree. PMT does not copy the
+UMT library source into this repository; developers provide an OG UMT source
+checkout when building the backend.
+
+- Project: https://github.com/UnderminersTeam/UndertaleModTool
+- License: GNU General Public License v3.0 (GPL-3.0)
+- Copyright and contributor notices remain with the UndertaleModTool project.
+  Consult its LICENSE file and preserve those notices when distributing builds
+  containing UndertaleModLib and its dependencies.
