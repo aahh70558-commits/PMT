@@ -16,7 +16,7 @@ class DotNetBridgeTests(unittest.TestCase):
     def test_json_response_is_decoded(self):
         bridge = PMTDotNetBridge()
         bridge.dotnet = "/usr/bin/dotnet"
-        bridge.project = Path("/tmp/PMT.Backend.csproj")
+        bridge.project = Path(__file__).resolve().parents[1] / "backend" / "PMT.Backend.csproj"
         result = subprocess.CompletedProcess([], 0, '{"ok":true,"sprites":[{"name":"spr_test"}]}\n', "")
         with patch("pmt_dotnet_bridge.subprocess.run", return_value=result):
             response = bridge._invoke("list-sprites", "data.win")
