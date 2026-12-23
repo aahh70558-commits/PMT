@@ -51,7 +51,7 @@ def test_txtr_blob_append_patches_absolute_pointer_and_form_size():
     data[:4] = b"FORM"
     struct.pack_into("<I", data, 4, 56)
     edited = replace_txtr_blob(bytes(data), pointer_offset=20, size_offset=28, blob=b"PNGDATA")
-    pointer, size = struct.unpack_from("<II", edited, 20)
+    pointer = struct.unpack_from("<I", edited, 20)[0]\n    size = struct.unpack_from("<I", edited, 28)[0]
     assert pointer == 64
     assert size == 7
     assert edited[pointer:pointer + size] == b"PNGDATA"
