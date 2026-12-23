@@ -112,7 +112,7 @@ def replace_txtr_blob(data: bytes, *, pointer_offset: int, size_offset: int,
         raise EditError("TXTR pointer/size field is outside the file.")
     new_offset = (len(data) + alignment - 1) & ~(alignment - 1)
     result = bytearray(data)
-    result.extend(b"\\0" * (new_offset - len(result)))
+    result.extend(bytes(new_offset - len(result)))
     result.extend(blob)
     struct.pack_into("<II", result, pointer_offset, new_offset, len(blob))
     if result[:4] == b"FORM":
@@ -188,7 +188,7 @@ def _append_u32_array(result: bytearray, values: Iterable[int]) -> int:
     if len(values) > 1_000_000 or any(not 0 <= value <= 0xFFFFFFFF for value in values):
         raise EditError("Pointer/ID array contains an invalid value or too many entries.")
     offset = (len(result) + 3) & ~3
-    result.extend(b"\\0" * (offset - len(result)))
+    result.extend(bytes(offset - len(result)))
     result.extend(struct.pack("<I", len(values)))
     if values:
         result.extend(struct.pack(f"<{len(values)}I", *values))
@@ -231,7 +231,7 @@ def rebuild_room_instance_pointer_list(data: bytes, *, list_pointer_field: int,
             has_pre_create_code=has_pre_create_code
         )
         offset = (len(result) + 3) & ~3
-        result.extend(b"\\0" * (offset - len(result)))
+        result.extend(bytes(offset - len(result)))
         result.extend(encoded)
         new_offsets[item.instance_id] = offset
     pointer_list_offset = _append_u32_array(result, [new_offsets[item_id] for item_id in ids])
