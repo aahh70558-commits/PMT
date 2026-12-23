@@ -28,5 +28,8 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Get UndertaleModTool source
         run: git clone --depth 1 https://github.com/UnderminersTeam/UndertaleModTool.git vendor/UndertaleModTool
+      - name: Initialize UMT submodules
+        working-directory: vendor/UndertaleModTool
+        run: git submodule update --init --recursive
       - name: Build PMT UndertaleModLib bridge
         run: dotnet build backend/PMT.Backend.csproj -c Release
